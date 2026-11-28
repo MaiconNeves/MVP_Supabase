@@ -1,0 +1,9 @@
+streamlit
+pandas
+numpy
+openpyxl
+requests
+psycopg[binary]
+google-genai
+Pillow
+streamlit-qrcode-scanner

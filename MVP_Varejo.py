@@ -65,12 +65,12 @@ def _carregar_dados_cliente_na_sessao(cliente_id: str):
     st.session_state["itens_coletados"] = {}
     df_prod = carregar_produtos_cliente(cliente_id)
     df_movs = carregar_movimentacoes_cliente(cliente_id)
-    chaves_db = listar_chaves_existentes_cliente(cliente_id)
 
     st.session_state["df_movs_detalhadas"] = df_movs
-    st.session_state["chaves_xml_lidas"] = {
-        chave_tipo for chave_tipo, arquivado in chaves_db.items() if not arquivado
-    }
+    if not df_movs.empty and "Chave_NFe" in df_movs.columns and "Tipo" in df_movs.columns:
+        st.session_state["chaves_xml_lidas"] = set(zip(df_movs["Chave_NFe"], df_movs["Tipo"]))
+    else:
+        st.session_state["chaves_xml_lidas"] = set()
 
     if not df_prod.empty:
         st.session_state["ponto_partida"] = {
@@ -453,7 +453,7 @@ def _renderizar_etapa_1_ponto_partida():
 def _renderizar_etapa_2_xmls():
     st.header("2. Processamento de XMLs (Cruzamento por EAN)")
     st.caption(
-        "Suba os arquivos XML individuais ou pacotes (.ZIP). Os movimentos são consolidados por dia em JSONB no Supabase sem duplicar notas já importadas."
+        "Suba os arquivos XML individuais ou pacotes (.ZIP). As notas são gravadas no Supabase sem duplicar notas já importadas."
     )
 
     if "msg_sucesso_xml" in st.session_state:
@@ -486,7 +486,7 @@ def _renderizar_etapa_2_xmls():
             st.error("Selecione um cliente na barra lateral primeiro.")
             return
 
-        with st.spinner("Verificando notas já importadas, consolidando por dia em JSONB e salvando no Supabase..."):
+        with st.spinner("Verificando notas já importadas, salvando no Supabase e consolidando..."):
             chaves_no_banco = listar_chaves_existentes_cliente(cliente_id)
             todos_itens = []
             chaves_vistas_lote = set()
@@ -590,18 +590,18 @@ def _renderizar_etapa_2_xmls():
                 if k_bak in st.session_state:
                     del st.session_state[k_bak]
 
-            chaves_atualizadas = listar_chaves_existentes_cliente(cliente_id)
-            chaves_ativas = {c for c, arq in chaves_atualizadas.items() if not arq}
-
             st.session_state["df_xml_consolidado"] = df_cons
             st.session_state["df_movs_detalhadas"] = df_movs
-            st.session_state["chaves_xml_lidas"] = chaves_ativas
+            st.session_state["chaves_xml_lidas"] = set(
+                zip(df_movs["Chave_NFe"], df_movs["Tipo"])
+            )
 
-            qtd_notas_novas = len(chaves_vistas_lote) - total_duplicadas
+            qtd_itens_saida = len(df_movs[df_movs["Tipo"] == "Saída"])
+            qtd_itens_entrada = len(df_movs[df_movs["Tipo"] == "Entrada"])
             st.session_state["xml_uploader_iteracao"] = iter_up + 1
             st.session_state["msg_sucesso_xml"] = (
-                f"Salvo no Supabase! {qtd_notas_novas} nota(s) nova(s) consolidada(s) "
-                f"({len(chaves_ativas)} notas totais no ciclo) — {len(df_cons)} EANs atualizados."
+                f"Salvo no Supabase! {len(st.session_state['chaves_xml_lidas'])} nota(s) "
+                f"({qtd_itens_entrada} linhas de entrada e {qtd_itens_saida} linhas de saída) — {len(df_cons)} EANs consolidados."
             )
             if total_duplicadas > 0:
                 st.session_state["msg_aviso_xml"] = (
@@ -715,8 +715,27 @@ def _recalcular_consolidado_cliente(cliente_id: str):
     return df_cons, df_movs
 
 
-def _gravar_ajuste_estoque(cliente_id: str, sku: str, desc: str, tipo_mov: str, qtd: float, motivo: str, obs: str):
-    """Registra movimentação de ajuste (Modelo='AJ') no Supabase sem distorcer a DMD."""
+def _obter_data_padrao_ajuste(df_movs: pd.DataFrame):
+    """Retorna a última data dos XMLs fiscais carregados (ou hoje se não houver XMLs)."""
+    if df_movs is not None and not df_movs.empty and "Data_Emissao" in df_movs.columns:
+        df_xmls = df_movs[df_movs.get("Modelo", "55").astype(str) != "AJ"] if "Modelo" in df_movs.columns else df_movs
+        datas_validas = pd.to_datetime(df_xmls["Data_Emissao"], errors="coerce").dropna()
+        if not datas_validas.empty:
+            return datas_validas.max().date()
+    return datetime.now().date()
+
+
+def _gravar_ajuste_estoque(
+    cliente_id: str,
+    sku: str,
+    desc: str,
+    tipo_mov: str,
+    qtd: float,
+    motivo: str,
+    obs: str,
+    data_ajuste_str: str,
+):
+    """Registra movimentação de ajuste (Modelo='AJ') no Supabase com a data escolhida."""
     agora = datetime.now()
     chave_aj = f"AJ-{agora.strftime('%Y%m%d%H%M%S%f')[:18]}"
     texto_obs = f"[{motivo}] {obs}".strip()
@@ -726,7 +745,7 @@ def _gravar_ajuste_estoque(cliente_id: str, sku: str, desc: str, tipo_mov: str, 
                 "Chave_NFe": chave_aj,
                 "Numero_NF": "AJUSTE",
                 "Modelo": "AJ",
-                "Data_Emissao": agora.strftime("%Y-%m-%d"),
+                "Data_Emissao": data_ajuste_str,
                 "Tipo": tipo_mov,
                 "Item": "1",
                 "SKU": sku,
@@ -748,10 +767,22 @@ def _gravar_ajuste_estoque(cliente_id: str, sku: str, desc: str, tipo_mov: str, 
 
 
 @st.dialog("Confirmar Lançamento de Ajuste")
-def _modal_confirmar_ajuste(cliente_id: str, sku: str, desc: str, saldo_atual: float, tipo_mov: str, qtd: float, motivo: str, obs: str):
+def _modal_confirmar_ajuste(
+    cliente_id: str,
+    sku: str,
+    desc: str,
+    saldo_atual: float,
+    tipo_mov: str,
+    qtd: float,
+    motivo: str,
+    obs: str,
+    data_ajuste_str: str,
+):
     novo_saldo = saldo_atual + qtd if tipo_mov == "Entrada" else saldo_atual - qtd
-    st.markdown(f"Produto: {sku} — {desc}")
-    st.markdown(f"Operação: {tipo_mov} ({motivo}) de {qtd:,.2f} UN")
+    data_br = datetime.strptime(data_ajuste_str, "%Y-%m-%d").strftime("%d/%m/%Y")
+    st.markdown(f"**Produto:** {sku} — {desc}")
+    st.markdown(f"**Data do Ajuste:** {data_br}")
+    st.markdown(f"**Operação:** {tipo_mov} ({motivo}) de {qtd:,.2f} UN")
     if obs:
         st.caption(f"Observação: {obs}")
     c1, c2 = st.columns(2)
@@ -761,8 +792,10 @@ def _modal_confirmar_ajuste(cliente_id: str, sku: str, desc: str, saldo_atual: f
         st.info("Este ajuste abaterá o estoque físico sem alterar a Venda Média Diária (DMD).")
     col_ok, col_cancel = st.columns(2)
     if col_ok.button("✅ Confirmar e Gravar", type="primary", use_container_width=True):
-        _gravar_ajuste_estoque(cliente_id, sku, desc, tipo_mov, qtd, motivo, obs)
-        st.session_state["msg_sucesso_ajuste"] = f"Ajuste registrado: {tipo_mov} de {qtd:,.2f} un. em {sku} ({motivo})."
+        _gravar_ajuste_estoque(cliente_id, sku, desc, tipo_mov, qtd, motivo, obs, data_ajuste_str)
+        st.session_state["msg_sucesso_ajuste"] = (
+            f"Ajuste registrado em {data_br}: {tipo_mov} de {qtd:,.2f} un. em {sku} ({motivo})."
+        )
         st.rerun()
     if col_cancel.button("Cancelar", use_container_width=True):
         st.rerun()
@@ -795,11 +828,14 @@ def renderizar_aba_ajustes():
         for _, row in df_cons.sort_values("Descrição").iterrows()
     }
 
+    data_padrao_xml = _obter_data_padrao_ajuste(df_movs)
+
     with st.container(border=True):
         st.subheader("Novo Lançamento")
         sel_label = st.selectbox("Selecione o Produto (EAN / Descrição):", list(opcoes_sku.keys()))
         sku_sel, desc_sel, saldo_sel = opcoes_sku[sel_label]
-        c1, c2, c3 = st.columns([1.2, 1.3, 1])
+
+        c1, c2, c3, c4 = st.columns([1.1, 1.2, 0.9, 1.0])
         tipo_aj = c1.selectbox("Tipo de Movimentação:", ["Saída (Baixa)", "Entrada (Sobra)"])
         motivo_aj = c2.selectbox(
             "Motivo:",
@@ -813,11 +849,29 @@ def renderizar_aba_ajustes():
             ],
         )
         qtd_aj = c3.number_input("Quantidade (UN):", min_value=0.01, step=1.0, value=1.0)
+        data_aj = c4.date_input(
+            "Data do Ajuste:",
+            value=data_padrao_xml,
+            format="DD/MM/YYYY",
+            help="Por padrão inicia com a última data dos XMLs carregados para não distorcer a janela de dias do Kardex. Altere se quiser lançar em outra data específica.",
+        )
+
         obs_aj = st.text_input("Observação (opcional):", placeholder="Ex.: Garrafa caiu no corredor / Lote vencido em novembro")
 
         if st.button("Registrar Ajuste", type="primary"):
             tipo_limpo = "Saída" if "Saída" in tipo_aj else "Entrada"
-            _modal_confirmar_ajuste(cliente_id, sku_sel, desc_sel, saldo_sel, tipo_limpo, qtd_aj, motivo_aj, obs_aj)
+            data_aj_str = data_aj.strftime("%Y-%m-%d")
+            _modal_confirmar_ajuste(
+                cliente_id,
+                sku_sel,
+                desc_sel,
+                saldo_sel,
+                tipo_limpo,
+                qtd_aj,
+                motivo_aj,
+                obs_aj,
+                data_aj_str,
+            )
 
     st.subheader("Histórico de Ajustes no Ciclo Atual")
     if not df_movs.empty and "Modelo" in df_movs.columns:

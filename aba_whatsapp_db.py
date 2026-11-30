@@ -1,209 +1,253 @@
-from datetime import datetime
 import urllib.parse
+from datetime import datetime
 import pandas as pd
 import streamlit as st
 
-from db_supabase import encerrar_ciclo_e_resetar_movimentacoes_db
+from db_supabase import (
+    encerrar_ciclo_e_resetar_movimentacoes_db,
+    listar_clientes,
+    registrar_fechamento_ciclo_db,
+)
 
 
-def _obter_cliente_id_sessao() -> str | None:
-    """Busca o ID do cliente ativo cobrindo todas as chaves usadas no session_state."""
-    cid = st.session_state.get("cliente_id_ativo")
-    if cid:
-        return str(cid)
-
-    cliente_atual = st.session_state.get("cliente_atual")
-    if isinstance(cliente_atual, dict) and cliente_atual.get("id"):
-        return str(cliente_atual["id"])
-
-    cid_legacy = st.session_state.get("cliente_id")
-    if cid_legacy:
-        return str(cid_legacy)
-
-    return None
+def _formatar_moeda(valor: float) -> str:
+    try:
+        v = float(valor or 0.0)
+    except (TypeError, ValueError):
+        v = 0.0
+    return f"R$ {v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def _gerar_texto_whatsapp(
-    loja_nome: str,
-    df_ind: pd.DataFrame,
-    data_inicio: str = "",
-    data_fim: str = "",
-) -> str:
-    """Monta a mensagem executiva formatada para envio via WhatsApp ao gestor da loja."""
-    periodo_txt = f" ({data_inicio} a {data_fim})" if data_inicio and data_fim else ""
-    linhas = [
-        f"*RESUMO DE ESTOQUE E RUPTURA - {loja_nome.upper()}*{periodo_txt}",
-        f"_Gerado em {datetime.now().strftime('%d/%m/%Y %H:%M')}_",
-        "",
-    ]
-
-    if df_ind is None or df_ind.empty:
-        linhas.append("Sem movimentacoes consolidadas para o periodo atual.")
-        return "\n".join(linhas)
-
-    total_skus = len(df_ind)
-    rupturas = df_ind[df_ind["Status_Estoque"].str.contains("Ruptura|Crítico|Critico", case=False, na=False)]
-    qtd_ruptura = len(rupturas)
-
-    receita_perdida = 0.0
-    if "Receita_Perdida_Est" in df_ind.columns:
-        receita_perdida = float(pd.to_numeric(df_ind["Receita_Perdida_Est"], errors="coerce").fillna(0).sum())
-
-    valor_estoque_atual = 0.0
-    if "Valor_Estoque_Atual" in df_ind.columns:
-        valor_estoque_atual = float(pd.to_numeric(df_ind["Valor_Estoque_Atual"], errors="coerce").fillna(0).sum())
-
-    linhas.extend([
-        f"• *SKUs Monitorados:* {total_skus}",
-        f"• *Itens em Ruptura / Críticos:* {qtd_ruptura}",
-        f"• *Valor Estimado em Estoque:* R$ {valor_estoque_atual:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
-        f"• *Perda Estimada por Ruptura:* R$ {receita_perdida:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
-        "",
-    ])
-
-    if not rupturas.empty:
-        linhas.append("*TOP ITENS PRIORITÁRIOS PARA REPOSIÇÃO:*")
-        col_ord = "Receita_Perdida_Est" if "Receita_Perdida_Est" in rupturas.columns else "Vendas_Periodo"
-        top_itens = rupturas.sort_values(by=col_ord, ascending=False).head(8)
-
-        for _, row in top_itens.iterrows():
-            desc = str(row.get("Descricao", row.get("SKU", "")))[:38]
-            est = float(row.get("Estoque_Final", 0))
-            sug = float(row.get("Sugestao_Compra", 0)) if "Sugestao_Compra" in row else 0.0
-            if sug > 0:
-                linhas.append(f"- {desc} | Est: {est:.0f} un | Comprar: *{sug:.0f} un*")
-            else:
-                linhas.append(f"- {desc} | Est: {est:.0f} un ({row.get('Status_Estoque', 'Atenção')})")
-        linhas.append("")
-
-    linhas.append("Qualquer dúvida sobre a reposição, estou à disposição!")
-    return "\n".join(linhas)
-
-
-def renderizar_aba_fechamento(loja_nome: str):
-    """Renderiza a Aba 6: Fechamento de Ciclo, Resumo WhatsApp e Limpeza JSONB."""
-    st.subheader("6. Fechamento de Ciclo & Resumo Executivo (WhatsApp)")
-
-    cliente_id = _obter_cliente_id_sessao()
-    if not cliente_id:
-        st.warning("Selecione ou cadastre uma loja no menu lateral antes de acessar o fechamento.")
-        return
-
-    df_produtos = st.session_state.get("df_produtos", pd.DataFrame())
-    df_movs = st.session_state.get("df_movs_detalhadas", pd.DataFrame())
-    df_ind = st.session_state.get("indicadores_kardex", pd.DataFrame())
-
-    if df_produtos is None or df_produtos.empty:
-        st.info("Nenhum produto cadastrado para esta unidade. Cadastre ou importe o estoque inicial na Etapa 1.")
-        return
-
-    # Determina intervalo de datas exibido no resumo
-    data_ini_str, data_fim_str = "", ""
-    if df_movs is not None and not df_movs.empty and "Data" in df_movs.columns:
-        datas_validas = pd.to_datetime(df_movs["Data"], errors="coerce").dropna()
-        if not datas_validas.empty:
-            data_ini_str = datas_validas.min().strftime("%d/%m/%Y")
-            data_fim_str = datas_validas.max().strftime("%d/%m/%Y")
-
-    # KPIs rápidos do fechamento
-    col1, col2, col3, col4 = st.columns(4)
-    total_skus = len(df_produtos)
-    qtd_movs = len(df_movs) if df_movs is not None else 0
-
-    qtd_ruptura = 0
-    perda_est = 0.0
-    if df_ind is not None and not df_ind.empty:
-        if "Status_Estoque" in df_ind.columns:
-            qtd_ruptura = int(
-                df_ind["Status_Estoque"]
-                .astype(str)
-                .str.contains("Ruptura|Crítico|Critico", case=False, na=False)
-                .sum()
+def _resolver_cliente_ativo(loja_nome_param: str = "") -> tuple[str | None, str]:
+    """
+    Resolve o cliente ativo a partir de todas as possíveis chaves de sessão
+    ou pelo nome da loja passado por MVP_Varejo.py, consultando o banco se preciso.
+    """
+    # 1. Tenta chaves diretas de ID na sessão
+    for key in ["cliente_id", "cliente_id_ativo", "id_cliente", "selected_cliente_id"]:
+        val = st.session_state.get(key)
+        if val and str(val).strip():
+            nome = (
+                st.session_state.get("cliente_nome")
+                or st.session_state.get("loja_nome")
+                or loja_nome_param
+                or "Loja Ativa"
             )
-        if "Receita_Perdida_Est" in df_ind.columns:
-            perda_est = float(pd.to_numeric(df_ind["Receita_Perdida_Est"], errors="coerce").fillna(0).sum())
+            return str(val).strip(), str(nome)
 
-    col1.metric("SKUs Ativos", f"{total_skus}")
-    col2.metric("Registros Consolidados", f"{qtd_movs}")
-    col3.metric("Itens em Ruptura/Críticos", f"{qtd_ruptura}")
-    col4.metric(
-        "Perda Est. Ruptura",
-        f"R$ {perda_est:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
+    # 2. Tenta dicionários de cliente na sessão
+    for key in ["cliente_atual", "cliente_selecionado", "cliente", "unidade_ativa"]:
+        obj = st.session_state.get(key)
+        if isinstance(obj, dict) and obj.get("id"):
+            nome = obj.get("nome_fantasia") or obj.get("nome") or loja_nome_param or "Loja Ativa"
+            return str(obj["id"]).strip(), str(nome)
+
+    # 3. Varre qualquer item do session_state que pareça um dict de cliente vindo do Supabase
+    for k, obj in st.session_state.items():
+        if isinstance(obj, dict) and "id" in obj and ("cnpj" in obj or "nome_fantasia" in obj or "telefone_whatsapp" in obj):
+            nome = obj.get("nome_fantasia") or obj.get("nome") or loja_nome_param or "Loja Ativa"
+            return str(obj["id"]).strip(), str(nome)
+
+    # 4. Fallback: consulta listar_clientes() no Supabase e casa pelo loja_nome ou único cadastrado
+    try:
+        clientes = listar_clientes() or []
+    except Exception:
+        clientes = []
+
+    if clientes:
+        alvo = (loja_nome_param or "").strip().lower()
+        if alvo:
+            for c in clientes:
+                nf = str(c.get("nome_fantasia") or c.get("nome") or "").strip().lower()
+                cnpj = str(c.get("cnpj") or "").strip().lower()
+                if nf and (nf == alvo or nf in alvo or alvo in nf):
+                    return str(c["id"]), str(c.get("nome_fantasia") or c.get("nome") or loja_nome_param)
+                if cnpj and cnpj in alvo:
+                    return str(c["id"]), str(c.get("nome_fantasia") or c.get("nome") or loja_nome_param)
+
+        # Se existe apenas 1 cliente cadastrado no banco e tem dados carregados na sessão, usa ele
+        if len(clientes) == 1:
+            c = clientes[0]
+            return str(c["id"]), str(c.get("nome_fantasia") or c.get("nome") or loja_nome_param or "Loja Ativa")
+
+    return None, loja_nome_param or ""
+
+
+def renderizar_aba_fechamento(loja_nome: str = ""):
+    st.subheader("📲 6. Fechamento de Ciclo, Resumo WhatsApp e Histórico")
+
+    cliente_id, nome_loja_resolvido = _resolver_cliente_ativo(loja_nome)
+    nome_exibicao = nome_loja_resolvido or loja_nome or "Loja Ativa"
+
+    # Permite seleção manual direta na aba caso haja múltiplos clientes e nenhum tenha sido resolvido
+    if not cliente_id:
+        try:
+            todos_clientes = listar_clientes() or []
+        except Exception:
+            todos_clientes = []
+
+        if todos_clientes:
+            st.info("Selecione abaixo a unidade para gerar o fechamento e o resumo de WhatsApp:")
+            opcoes = {
+                f"{c.get('nome_fantasia') or c.get('nome') or 'Unidade'} ({c.get('cnpj') or 'Sem CNPJ'})": c
+                for c in todos_clientes
+            }
+            escolha = st.selectbox("Unidade para Fechamento:", list(opcoes.keys()), key="sel_cliente_aba6")
+            cli_escolhido = opcoes[escolha]
+            cliente_id = str(cli_escolhido["id"])
+            nome_exibicao = str(cli_escolhido.get("nome_fantasia") or cli_escolhido.get("nome") or nome_exibicao)
+            st.session_state["cliente_id_ativo"] = cliente_id
+            st.session_state["cliente_atual"] = cli_escolhido
+        else:
+            st.warning("⚠️ Nenhuma loja cadastrada ou selecionada. Cadastre uma loja na Etapa 1 para continuar.")
+            return
+
+    df_prod = st.session_state.get("df_produtos", pd.DataFrame())
+    df_movs = st.session_state.get("df_movs_detalhadas", pd.DataFrame())
+    df_kardex = st.session_state.get("indicadores_kardex", pd.DataFrame())
+
+    # Tenta localizar o DataFrame de indicadores calculado na Aba 4 sob qualquer nome usado no session_state
+    if df_kardex is None or (isinstance(df_kardex, pd.DataFrame) and df_kardex.empty):
+        for k in ["df_indicadores", "df_kardex", "resultado_indicadores", "df_resultado_kardex"]:
+            cand = st.session_state.get(k)
+            if isinstance(cand, pd.DataFrame) and not cand.empty:
+                df_kardex = cand
+                break
+
+    st.caption(f"Unidade selecionada: **{nome_exibicao}** | ID: `{cliente_id}`")
+
+    if (df_prod is None or df_prod.empty) and (df_kardex is None or df_kardex.empty):
+        st.info("ℹ️ Carregue os produtos ou importe os XMLs nas etapas anteriores para visualizar o resumo do ciclo.")
+        return
+
+    # Consolida métricas para o resumo executivo
+    base_df = df_kardex if (isinstance(df_kardex, pd.DataFrame) and not df_kardex.empty) else df_prod
+
+    total_skus = len(base_df)
+    qtd_ruptura = 0
+    qtd_alerta = 0
+    valor_compra_sugerida = 0.0
+    itens_criticos = []
+
+    col_status = next((c for c in ["Status", "Status_Estoque", "Situacao"] if c in base_df.columns), None)
+    col_desc = next((c for c in ["Descricao", "Produto", "Nome"] if c in base_df.columns), None)
+    col_sug = next((c for c in ["Sugestao_Compra", "Sugestao_Compra_UN", "Qtd_Comprar"] if c in base_df.columns), None)
+    col_custo = next((c for c in ["Custo_Unitario", "Custo", "Preco_Custo"] if c in base_df.columns), None)
+    col_est = next((c for c in ["Estoque_Atual", "Saldo_Atual", "Estoque_Final"] if c in base_df.columns), None)
+
+    if col_status:
+        s_upper = base_df[col_status].astype(str).str.upper()
+        qtd_ruptura = int(s_upper.str.contains("RUPTURA|ZERADO|CRÍTICO|CRITICO").sum())
+        qtd_alerta = int(s_upper.str.contains("ATENÇÃO|ATENCAO|BAIXO|ALERTA|REPOR").sum())
+
+    if col_sug and col_custo:
+        sug_num = pd.to_numeric(base_df[col_sug], errors="coerce").fillna(0.0)
+        custo_num = pd.to_numeric(base_df[col_custo], errors="coerce").fillna(0.0)
+        valor_compra_sugerida = float((sug_num * custo_num).sum())
+
+    if col_desc:
+        df_crit = base_df.copy()
+        if col_status:
+            mask = df_crit[col_status].astype(str).str.upper().str.contains("RUPTURA|ZERADO|CRÍTICO|CRITICO|ATENÇÃO|ATENCAO|BAIXO|ALERTA|REPOR")
+            df_crit = df_crit[mask]
+        for _, row in df_crit.head(10).iterrows():
+            desc = str(row.get(col_desc, "")).strip()
+            est_val = row.get(col_est, 0) if col_est else ""
+            sug_val = row.get(col_sug, 0) if col_sug else ""
+            linha = f"• {desc}"
+            if col_est:
+                linha += f" (Est: {int(float(est_val or 0))}"
+                if col_sug and float(sug_val or 0) > 0:
+                    linha += f" | Comprar: {int(float(sug_val))}"
+                linha += ")"
+            itens_criticos.append(linha)
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("SKUs Analisados", f"{total_skus}")
+    c2.metric("Em Ruptura / Crítico", f"{qtd_ruptura}")
+    c3.metric("Em Atenção / Repor", f"{qtd_alerta}")
+    c4.metric("Investimento Sugerido", _formatar_moeda(valor_compra_sugerida))
+
+    st.divider()
+
+    # Monta texto padrão para WhatsApp
+    data_hoje = datetime.now().strftime("%d/%m/%Y")
+    bloco_itens = "\n".join(itens_criticos) if itens_criticos else "• Nenhum item crítico identificado neste ciclo."
+
+    texto_padrao = (
+        f"📊 *RESUMO DE ESTOQUE & REPOSIÇÃO — {nome_exibicao.upper()}*\n"
+        f"📅 Data: {data_hoje}\n\n"
+        f"✅ *SKUs Analisados:* {total_skus}\n"
+        f"🚨 *Itens em Ruptura:* {qtd_ruptura}\n"
+        f"⚠️ *Itens em Atenção:* {qtd_alerta}\n"
+        f"💰 *Sugestão de Compra:* {_formatar_moeda(valor_compra_sugerida)}\n\n"
+        f"*Principais Prioridades de Reposição:*\n"
+        f"{bloco_itens}\n\n"
+        f"_Gerado automaticamente pelo Sistema de Gestão de Estoque._"
     )
 
-    if df_ind is None or df_ind.empty:
-        st.info("Dica: Abra a aba **4. Indicadores e Kardex** antes do fechamento para atualizar os cálculos de ruptura e sugestão de compra.")
-
-    st.markdown("---")
-    st.markdown("### 📱 Mensagem Pronta para WhatsApp")
-
-    texto_wpp = _gerar_texto_whatsapp(
-        loja_nome=loja_nome,
-        df_ind=df_ind,
-        data_inicio=data_ini_str,
-        data_fim=data_fim_str,
+    st.markdown("### 💬 Mensagem Executiva para WhatsApp")
+    msg_editada = st.text_area(
+        "Revise ou edite o texto antes de enviar:",
+        value=texto_padrao,
+        height=260,
+        key=f"msg_wpp_{cliente_id}",
     )
 
-    texto_editado = st.text_area(
-        "Revise ou edite o resumo antes de enviar:",
-        value=texto_wpp,
-        height=280,
-        key=f"txt_wpp_{cliente_id}",
+    # Busca telefone do cliente se disponível
+    telefone_wpp = ""
+    cli_obj = st.session_state.get("cliente_atual")
+    if isinstance(cli_obj, dict):
+        telefone_wpp = "".join(ch for ch in str(cli_obj.get("telefone_whatsapp") or cli_obj.get("telefone") or "") if ch.isdigit())
+
+    texto_url = urllib.parse.quote(msg_editada)
+    if telefone_wpp:
+        if not telefone_wpp.startswith("55"):
+            telefone_wpp = "55" + telefone_wpp
+        link_wpp = f"https://wa.me/{telefone_wpp}?text={texto_url}"
+    else:
+        link_wpp = f"https://wa.me/?text={texto_url}"
+
+    st.link_button("📲 Abrir e Enviar no WhatsApp", link_wpp, type="primary")
+
+    st.divider()
+
+    # Encerramento de Ciclo e Limpeza do JSONB no Supabase
+    st.markdown("### 🔒 Encerramento de Ciclo (Virada de Saldo & Limpeza JSONB)")
+    st.info(
+        "Ao encerrar o ciclo, os saldos finais e acumulados de vendas/dias disponíveis são gravados na tabela "
+        "**produtos** e os registros diários em **JSONB** (`movimentacoes_diarias`) deste ciclo são removidos do banco para manter o sistema leve."
     )
 
-    col_btn1, col_btn2 = st.columns([1, 2])
-    with col_btn1:
-        texto_url = urllib.parse.quote(texto_editado)
-        link_wpp = f"https://api.whatsapp.com/send?text={texto_url}"
-        st.link_button("📲 Abrir no WhatsApp", link_wpp, use_container_width=True)
-
-    with col_btn2:
-        st.download_button(
-            label="📥 Baixar Resumo (.txt)",
-            data=texto_editado.encode("utf-8"),
-            file_name=f"resumo_{loja_nome.lower().replace(' ', '_')}_{datetime.now().strftime('%Y%m%d')}.txt",
-            mime="text/plain",
-            use_container_width=True,
-        )
-
-    st.markdown("---")
-    st.markdown("### 🔒 Encerrar Ciclo Atual")
-    st.caption(
-        "Ao encerrar o ciclo, os saldos finais calculados passam a ser o novo Estoque Inicial dos produtos, "
-        "os acumulados históricos são atualizados e os registros diários (JSONB) deste período são limpos para manter o banco leve."
+    confirmar = st.checkbox(
+        f"Confirmo que desejo encerrar o ciclo atual da unidade **{nome_exibicao}** e limpar as movimentações diárias consolidadas.",
+        key=f"chk_encerrar_{cliente_id}",
     )
 
-    confirmar_fechamento = st.checkbox(
-        "Confirmo que revisei os indicadores e desejo encerrar o ciclo atual desta unidade.",
-        key=f"chk_fechar_{cliente_id}",
-    )
-
-    if st.button(
-        "✅ Encerrar Ciclo e Iniciar Novo Período",
-        type="primary",
-        disabled=not confirmar_fechamento,
-        use_container_width=True,
-    ):
-        with st.spinner("Consolidando saldos finais e limpando movimentações diárias no Supabase..."):
+    if st.button("🔒 Encerrar Ciclo na Nuvem", type="secondary", disabled=not confirmar, key=f"btn_encerrar_{cliente_id}"):
+        with st.spinner("Gravando saldos finais e limpando movimentações diárias no Supabase..."):
             try:
-                df_para_fechar = df_ind if (df_ind is not None and not df_ind.empty) else df_produtos
+                resumo_json = {
+                    "data_fechamento": datetime.now().isoformat(),
+                    "loja": nome_exibicao,
+                    "total_skus": total_skus,
+                    "qtd_ruptura": qtd_ruptura,
+                    "qtd_alerta": qtd_alerta,
+                    "valor_compra_sugerida": valor_compra_sugerida,
+                }
+                try:
+                    registrar_fechamento_ciclo_db(cliente_id, resumo_json)
+                except Exception:
+                    pass
+
                 encerrar_ciclo_e_resetar_movimentacoes_db(
                     cliente_id=cliente_id,
-                    df_fechamento=df_para_fechar,
+                    df_produtos_atualizado=df_prod if isinstance(df_prod, pd.DataFrame) else pd.DataFrame(),
                 )
 
-                # Atualiza estoque inicial na memória e limpa movimentações consolidadas
-                if df_ind is not None and not df_ind.empty and "Estoque_Final" in df_ind.columns:
-                    mapa_final = dict(zip(df_ind["SKU"].astype(str), df_ind["Estoque_Final"]))
-                    df_produtos["Estoque_Inicial"] = (
-                        df_produtos["SKU"].astype(str).map(mapa_final).fillna(df_produtos["Estoque_Inicial"])
-                    )
-                    st.session_state["df_produtos"] = df_produtos
-
+                # Limpa movimentações detalhadas da memória para iniciar novo ciclo limpo
                 st.session_state["df_movs_detalhadas"] = pd.DataFrame()
                 st.session_state["indicadores_kardex"] = pd.DataFrame()
-
-                st.success("Ciclo encerrado com sucesso! Os saldos finais foram gravados como novo estoque inicial e o histórico diário foi limpo.")
-                st.rerun()
+                st.success("✅ Ciclo encerrado com sucesso! Os saldos foram atualizados e os registros diários em JSONB foram limpos.")
             except Exception as e:
-                st.error(f"Erro ao encerrar ciclo no banco de dados: {e}")
+                st.error(f"❌ Erro ao encerrar ciclo: {e}")

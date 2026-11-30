@@ -1,224 +1,191 @@
-from datetime import datetime
-import re
-import urllib.parse
-import pandas as pd
 import streamlit as st
-from aba_indicadores import calcular_indicadores_estoque
-from db_supabase import registrar_fechamento_ciclo_db
+import pandas as pd
+import numpy as np
+from urllib.parse import quote
+import io
+import zipfile
+from db_supabase import encerrar_ciclo_e_resetar_movimentacoes_db
 
 
-def _limpar_telefone_whatsapp(telefone: str) -> str:
-    digitos = re.sub(r"\D", "", str(telefone or ""))
-    if not digitos:
-        return ""
-    if len(digitos) in (10, 11):
-        digitos = "55" + digitos
-    return digitos
+def _gerar_zip_relatorios_fechamento(df_produtos: pd.DataFrame, kpis: dict, cliente_nome: str) -> bytes:
+    """Gera um pacote ZIP com 3 planilhas Excel organizadas para envio e auditoria do cliente."""
+    buf_zip = io.BytesIO()
+    nome_limpo = "".join([c if c.isalnum() else "_" for c in str(cliente_nome)]).strip("_") or "Loja"
 
+    with zipfile.ZipFile(buf_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+        # 1. Resumo Executivo & Financeiro
+        buf_resumo = io.BytesIO()
+        df_resumo = pd.DataFrame([
+            {"Indicador": "Loja / Cliente", "Valor": cliente_nome},
+            {"Indicador": "Faturamento Estimado (Saídas)", "Valor": round(float(kpis.get("faturamento", 0.0)), 2)},
+            {"Indicador": "Lucro Bruto Estimado", "Valor": round(float(kpis.get("lucro", 0.0)), 2)},
+            {"Indicador": "Margem Bruta Média (%)", "Valor": round(float(kpis.get("margem_media", 0.0)), 2)},
+            {"Indicador": "Capital Parado em Estoque (Custo)", "Valor": round(float(kpis.get("capital_parado", 0.0)), 2)},
+            {"Indicador": "Venda Perdida Estimada (Ruptura)", "Valor": round(float(kpis.get("venda_perdida", 0.0)), 2)},
+            {"Indicador": "SKUs em Ruptura Crítica", "Valor": int(kpis.get("skus_ruptura", 0))},
+            {"Indicador": "Total de SKUs Monitorados", "Valor": len(df_produtos)},
+        ])
+        with pd.ExcelWriter(buf_resumo, engine="openpyxl") as writer:
+            df_resumo.to_excel(writer, index=False, sheet_name="Resumo_Executivo")
+        zf.writestr(f"01_Resumo_Executivo_{nome_limpo}.xlsx", buf_resumo.getvalue())
 
-def montar_resumo_executivo(nome_loja: str, responsavel: str, df_ind: pd.DataFrame, tipo_resumo: str) -> str:
-    saudacao = f"Olá {responsavel}!" if responsavel else "Olá!"
-    df = df_ind.copy()
-
-    for col in ["Saldo_Calculado", "DMD", "Total_Saidas", "Sugestao_Compra", "Cob_Alvo_Aplicada"]:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
-        else:
-            df[col] = 15.0 if col == "Cob_Alvo_Aplicada" else 0.0
-
-    if "Curva_ABC" not in df.columns:
-        df["Curva_ABC"] = "C"
-
-    if tipo_resumo == "🚨 Ruptura (Todos os Itens)":
-        criticos = (
-            df[df["Saldo_Calculado"] <= 0]
-            .sort_values(by=["Curva_ABC", "DMD", "Total_Saidas"], ascending=[True, False, False])
-            .head(20)
-        )
-        if criticos.empty:
-            return f"✅ *{nome_loja.upper()}* — Nenhum item está em ruptura hoje."
-
-        linhas = [
-            f"🚨 *ALERTA DE RUPTURA — {nome_loja.upper()}*",
-            f"{saudacao} Estes itens estão ZERADOS / EM RUPTURA agora:
-",
+        # 2. Lista de Compras Sugerida (Reposição)
+        buf_compras = io.BytesIO()
+        df_compras = df_produtos.copy()
+        if "Sugestao_Compra_UN" in df_compras.columns:
+            df_compras = df_compras[df_compras["Sugestao_Compra_UN"] > 0].copy()
+        cols_compras = [
+            c for c in [
+                "SKU", "Descricao", "Unidade_Entrada", "Fator_Conversao",
+                "Estoque_Calculado", "Venda_Media_Dia_Real", "Cobertura_Dias",
+                "Sugestao_Compra_UN", "Preco_Custo_UN", "Investimento_Compra_Estimado", "Status"
+            ] if c in df_compras.columns
         ]
-        for _, r in criticos.iterrows():
-            dmd = float(r["DMD"])
-            cob_alvo = float(r["Cob_Alvo_Aplicada"]) if float(r["Cob_Alvo_Aplicada"]) > 0 else 15.0
-            sug_calc = float(r["Sugestao_Compra"])
-            if sug_calc <= 0 and dmd > 0:
-                sug_calc = max(1.0, round(dmd * cob_alvo - float(r["Saldo_Calculado"])))
-            sug = int(round(sug_calc))
-            curva = r.get("Curva_ABC", "C")
+        if cols_compras:
+            df_compras = df_compras[cols_compras].sort_values(
+                by="Investimento_Compra_Estimado" if "Investimento_Compra_Estimado" in cols_compras else cols_compras[0],
+                ascending=False
+            )
+        with pd.ExcelWriter(buf_compras, engine="openpyxl") as writer:
+            df_compras.to_excel(writer, index=False, sheet_name="Sugestao_Compras")
+        zf.writestr(f"02_Lista_Compras_Reposicao_{nome_limpo}.xlsx", buf_compras.getvalue())
 
-            linhas.append(f"• *{r.get('Descrição', r.get('SKU', 'Produto'))}* (Curva {curva})")
-            linhas.append(f"  Venda média: {dmd:.2f}/dia | Sugestão compra: *{sug} un*")
-        return "
-".join(linhas)
-
-    elif tipo_resumo == "📦 Estoque Parado / Gôndola":
-        parados = (
-            df[(df["Saldo_Calculado"] > 0) & (df["Total_Saidas"] == 0)]
-            .sort_values(by="Saldo_Calculado", ascending=False)
-            .head(15)
-        )
-        if parados.empty:
-            return f"✅ *{nome_loja.upper()}* — Nenhum item parado com saldo positivo encontrado."
-
-        linhas = [
-            f"📦 *ITENS PARADOS — {nome_loja.upper()}*",
-            f"{saudacao} Itens com saldo em estoque mas sem vendas no período:
-",
+        # 3. Posição Geral de Estoque (Fechamento de Ciclo)
+        buf_estoque = io.BytesIO()
+        cols_est = [
+            c for c in [
+                "SKU", "Descricao", "Saldo_Inicial_UN", "Entradas_UN", "Saidas_UN",
+                "Estoque_Calculado", "Preco_Custo_UN", "Preco_Venda_UN",
+                "Dias_Disponiveis", "Dias_Ruptura", "Status"
+            ] if c in df_produtos.columns
         ]
-        for _, r in parados.iterrows():
-            linhas.append(f"• {r.get('Descrição', r.get('SKU', 'Produto'))} — Saldo: *{r['Saldo_Calculado']:.0f} un*")
-        return "
-".join(linhas)
+        df_est = df_produtos[cols_est].copy() if cols_est else df_produtos.copy()
+        with pd.ExcelWriter(buf_estoque, engine="openpyxl") as writer:
+            df_est.to_excel(writer, index=False, sheet_name="Posicao_Estoque")
+        zf.writestr(f"03_Posicao_Estoque_Fechamento_{nome_limpo}.xlsx", buf_estoque.getvalue())
 
-    else:
-        total_skus = len(df)
-        em_ruptura = int((df["Saldo_Calculado"] <= 0).sum())
-        parados = int(((df["Saldo_Calculado"] > 0) & (df["Total_Saidas"] == 0)).sum())
-        top_venda = df.sort_values(by="Total_Saidas", ascending=False).head(5)
-
-        linhas = [
-            f"📊 *RESUMO EXECUTIVO — {nome_loja.upper()}*",
-            f"{saudacao} Confira o raio-X rápido do estoque:
-",
-            f"• EANs monitorados: *{total_skus}*",
-            f"• Em Ruptura (Comprar urgente): *{em_ruptura} itens*",
-            f"• Parados (Conferir gôndola): *{parados} itens*
-",
-            "🏆 *Mais vendidos do período:*",
-        ]
-        for _, r in top_venda.iterrows():
-            linhas.append(f"  - {r.get('Descrição', r.get('SKU', ''))} ({int(r['Total_Saidas'])} un)")
-        return "
-".join(linhas)
+    buf_zip.seek(0)
+    return buf_zip.getvalue()
 
 
-def _preparar_csv_proximo_ciclo(df_fonte: pd.DataFrame) -> bytes:
-    df_export = pd.DataFrame()
-    df_export["EAN"] = df_fonte["SKU"]
-    df_export["Descrição"] = df_fonte.get("Descrição", "")
-    df_export["Categoria"] = df_fonte.get("Categoria", "Geral")
-    df_export["Marca"] = df_fonte.get("Marca", "Sem Marca")
-    df_export["Fator_Conversao"] = df_fonte.get("Fator_Conversao", 1.0)
-    df_export["Qtd Inicial"] = df_fonte.get("Saldo_Calculado", 0.0)
-    df_export["Ref_Data"] = datetime.now().strftime("%Y-%m-%d")
+def _montar_texto_whatsapp(df_produtos: pd.DataFrame, kpis: dict, cliente_nome: str) -> str:
+    fat = float(kpis.get("faturamento", 0.0))
+    lucro = float(kpis.get("lucro", 0.0))
+    margem = float(kpis.get("margem_media", 0.0))
+    perdida = float(kpis.get("venda_perdida", 0.0))
+    rupturas = int(kpis.get("skus_ruptura", 0))
+    parado = float(kpis.get("capital_parado", 0.0))
 
-    return df_export.to_csv(index=False, sep=";").encode("utf-8-sig")
+    top_ruptura_txt = ""
+    if not df_produtos.empty and "Venda_Perdida_Est" in df_produtos.columns:
+        df_rup = df_produtos[df_produtos["Venda_Perdida_Est"] > 0].sort_values("Venda_Perdida_Est", ascending=False).head(5)
+        if not df_rup.empty:
+            linhas = []
+            for _, r in df_rup.iterrows():
+                desc = str(r.get("Descricao", ""))[:32]
+                vp = float(r.get("Venda_Perdida_Est", 0.0))
+                sug = float(r.get("Sugestao_Compra_UN", 0.0))
+                linhas.append(f"• {desc} (Perda: R$ {vp:,.2f} | Comprar: {sug:,.0f} UN)")
+            top_ruptura_txt = "\n*🚨 TOP ITENS EM RUPTURA (REPOSIÇÃO URGENTE):*\n" + "\n".join(linhas) + "\n"
+
+    msg = (
+        f"*📊 RESUMO DE PERFORMANCE & ESTOQUE — {cliente_nome.upper()}*\n\n"
+        f"💰 *Faturamento no Ciclo:* R$ {fat:,.2f}\n"
+        f"📈 *Lucro Bruto Est.:* R$ {lucro:,.2f} ({margem:.1f}%)\n"
+        f"📦 *Capital em Estoque:* R$ {parado:,.2f}\n"
+        f"⚠️ *Venda Perdida (Ruptura):* R$ {perdida:,.2f} ({rupturas} SKUs)\n"
+        f"{top_ruptura_txt}\n"
+        f"📎 _Segue em anexo o pacote completo com a Lista de Compras Sugerida e o Fechamento de Estoque._"
+    )
+    return msg
 
 
-def renderizar_aba_fechamento(loja_nome_padrao: str = "Loja 01 - Matriz"):
-    st.header("📲 Fechamento de Ciclo e Envio via WhatsApp")
-
-    c1, c2, c3 = st.columns([1.8, 1.4, 1.4])
-    nome_loja = c1.text_input("Nome da Loja / Unidade:", value=loja_nome_padrao, key="teste_nome_loja")
-    responsavel = c2.text_input("Responsável / Comprador:", placeholder="Ex: Seu José", key="teste_resp")
-    telefone_raw = c3.text_input(
-        "WhatsApp Destino (com DDD):",
-        placeholder="Ex: 15999998888",
-        key="whats_destino",
+def renderizar_aba_fechamento(
+    df_produtos: pd.DataFrame,
+    df_movs: pd.DataFrame,
+    kpis: dict,
+    cliente_id: str = "",
+    cliente_nome: str = "Cliente",
+    telefone_whatsapp: str = ""
+):
+    st.subheader("📲 5. Entrega Executiva (WhatsApp) & Fechamento de Ciclo")
+    st.caption(
+        "Gere o relatório executivo para envio ao lojista e encerre o ciclo atual. "
+        "Ao encerrar o ciclo, o estoque calculado passa a ser o novo Saldo Inicial e os movimentos diários são consolidados."
     )
 
-    df_cons = st.session_state.get("df_xml_consolidado", pd.DataFrame())
-    if df_cons.empty:
-        st.warning("⚠️ Processe os XMLs na **Etapa 2** para liberar o fechamento e o envio por WhatsApp.")
+    if df_produtos is None or df_produtos.empty:
+        st.warning("Nenhum produto carregado para gerar o fechamento.")
         return
 
-    df_fonte = st.session_state.get("df_indicadores_calculados")
-    if df_fonte is None or df_fonte.empty or "DMD" not in df_fonte.columns:
-        df_movs = st.session_state.get("df_movs_detalhadas", pd.DataFrame())
-        dias_calc = 30
-        if df_movs is not None and not df_movs.empty and "Data_Emissao" in df_movs.columns:
-            datas_validas = pd.to_datetime(df_movs["Data_Emissao"], errors="coerce").dropna()
-            if not datas_validas.empty:
-                diff_dias = int((datas_validas.max() - datas_validas.min()).days) + 1
-                if 1 <= diff_dias <= 365:
-                    dias_calc = diff_dias
+    col1, col2 = st.columns([1.2, 1])
 
-        df_fonte, _ = calcular_indicadores_estoque(
-            df_consolidado=df_cons,
-            df_movs=df_movs,
-            dias_periodo=dias_calc,
+    with col1:
+        st.markdown("#### 💬 Mensagem Pronta para WhatsApp")
+        texto_wpp = _montar_texto_whatsapp(df_produtos, kpis, cliente_nome)
+        texto_editado = st.text_area(
+            "Revise ou personalize o resumo antes de enviar:",
+            value=texto_wpp,
+            height=260,
+            key="txt_wpp_fechamento"
         )
-        st.session_state["df_indicadores_calculados"] = df_fonte.copy()
+
+        tel_limpo = "".join([c for c in str(telefone_whatsapp) if c.isdigit()])
+        if tel_limpo and not tel_limpo.startswith("55"):
+            tel_limpo = "55" + tel_limpo
+
+        url_wpp = f"https://wa.me/{tel_limpo}?text={quote(texto_editado)}" if tel_limpo else f"https://wa.me/?text={quote(texto_editado)}"
+        st.link_button("📲 Abrir no WhatsApp Web / App", url_wpp, use_container_width=True, type="primary")
+
+    with col2:
+        st.markdown("#### 📦 Pacote de Planilhas do Cliente (.ZIP)")
+        st.info(
+            "O pacote contém 3 arquivos Excel prontos:\n"
+            "1. **Resumo Executivo** (KPIs financeiros)\n"
+            "2. **Lista de Compras Sugerida** (Reposição)\n"
+            "3. **Posição de Estoque** (Auditoria do ciclo)"
+        )
+        zip_bytes = _gerar_zip_relatorios_fechamento(df_produtos, kpis, cliente_nome)
+        nome_arq = f"Fechamento_{''.join([c if c.isalnum() else '_' for c in cliente_nome])}.zip"
+        st.download_button(
+            label="📥 Baixar Pacote Completo (.ZIP)",
+            data=zip_bytes,
+            file_name=nome_arq,
+            mime="application/zip",
+            use_container_width=True
+        )
 
     st.divider()
-    st.subheader("1. Enviar Resumo Gerencial pelo WhatsApp")
-    tipo_resumo = st.radio(
-        "Selecione o modelo de mensagem:",
-        options=[
-            "🚨 Ruptura (Todos os Itens)",
-            "📦 Estoque Parado / Gôndola",
-            "📊 Resumo Executivo do Dia",
-        ],
-        horizontal=True,
+    st.markdown("#### 🔒 Encerrar Ciclo Atual na Nuvem (Rollover de Estoque)")
+    st.warning(
+        "**Atenção:** Esta ação irá:\n"
+        "1. Gravar o **Estoque Calculado atual** como o novo **Saldo Inicial** de cada produto;\n"
+        "2. Acumular o histórico de vendas e dias disponíveis no cadastro para manter a inteligência de giro;\n"
+        "3. Limpar os registros diários consolidados (`movimentacoes_diarias`) deste ciclo para manter o banco leve."
     )
 
-    texto_gerado = montar_resumo_executivo(nome_loja, responsavel, df_fonte, tipo_resumo)
-    texto_editavel = st.text_area(
-        "Edite a mensagem antes de enviar (se desejar):",
-        value=texto_gerado,
-        height=240,
+    confirmar = st.checkbox(
+        f"Confirmo que já baixei os relatórios de **{cliente_nome}** e desejo encerrar este ciclo.",
+        key="chk_confirmar_encerramento_ciclo"
     )
 
-    telefone_limpo = _limpar_telefone_whatsapp(telefone_raw)
-    texto_codificado = urllib.parse.quote(texto_editavel)
-
-    col_btn1, col_btn2 = st.columns(2)
-    if telefone_limpo:
-        url_whats = f"https://wa.me/{telefone_limpo}?text={texto_codificado}"
-        col_btn1.link_button(
-            label=f"📲 Enviar para +{telefone_limpo} no WhatsApp",
-            url=url_whats,
-            type="primary",
-            use_container_width=True,
-        )
-    else:
-        col_btn1.info("💡 Preencha o **WhatsApp Destino** acima para liberar o envio direto ao contato.")
-
-    url_whats_compartilhar = f"https://api.whatsapp.com/send?text={texto_codificado}"
-    col_btn2.link_button(
-        label="📤 Escolher Contato / Grupo no WhatsApp",
-        url=url_whats_compartilhar,
-        use_container_width=True,
-    )
-
-    st.divider()
-    st.subheader("2. Encerrar Ciclo no Supabase ou Baixar Backup (.CSV)")
-    st.caption(
-        "Ao encerrar o ciclo na nuvem, o **Saldo Atual** vira automaticamente a **Qtd Inicial** do próximo período e as movimentações diárias antigas são limpas automaticamente."
-    )
-
-    b_cloud, b_csv = st.columns(2)
-    if b_cloud.button("☁️ Encerrar Ciclo e Salvar Saldo Inicial no Supabase", type="primary", use_container_width=True):
-        cliente_id = st.session_state.get("cliente_id_ativo")
+    if st.button("🔒 Encerrar Ciclo e Iniciar Novo Período", disabled=not confirmar, type="secondary"):
         if not cliente_id:
-            st.error("Nenhum cliente ativo selecionado.")
-        else:
-            resumo_kpi = {
-                "dias_periodo": 30,
-                "faturamento_total": float(df_fonte["Valor_Saidas"].sum()) if "Valor_Saidas" in df_fonte.columns else 0.0,
-                "valor_estoque_total": float(df_fonte["Valor_Estoque_Atual"].sum()) if "Valor_Estoque_Atual" in df_fonte.columns else 0.0,
-                "qtd_ruptura": int((df_fonte["Saldo_Calculado"] <= 0).sum()),
-                "perda_ruptura_total": float(df_fonte["Perda_Financeira_Hist"].sum()) if "Perda_Financeira_Hist" in df_fonte.columns else 0.0,
-            }
-            registrar_fechamento_ciclo_db(cliente_id, df_fonte, resumo_kpi)
-            st.session_state["cliente_id_ativo"] = None
-            st.session_state["df_movs_detalhadas"] = pd.DataFrame()
-            st.success("✅ Ciclo encerrado no Supabase! O saldo final já virou a Qtd Inicial do novo ciclo.")
-            st.rerun()
+            st.error("Selecione um cliente válido na barra lateral antes de encerrar o ciclo.")
+            return
 
-    data_hoje = datetime.now().strftime("%Y%m%d_%H%M")
-    csv_bytes = _preparar_csv_proximo_ciclo(df_fonte)
-
-    b_csv.download_button(
-        label="📥 Baixar Backup do Fechamento (.CSV)",
-        data=csv_bytes,
-        file_name=f"fechamento_estoque_{data_hoje}.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
+        with st.spinner("Consolidando saldos iniciais e limpando movimentações do ciclo na nuvem..."):
+            ok = encerrar_ciclo_e_resetar_movimentacoes_db(cliente_id, df_produtos)
+            if ok:
+                # Atualiza o estado em memória imediatamente para refletir o novo ciclo
+                df_novo = df_produtos.copy()
+                if "Estoque_Calculado" in df_novo.columns:
+                    df_novo["Saldo_Inicial_UN"] = pd.to_numeric(df_novo["Estoque_Calculado"], errors="coerce").fillna(0.0)
+                df_novo["Entradas_UN"] = 0.0
+                df_novo["Saidas_UN"] = 0.0
+                st.session_state["df_produtos_ativos"] = df_novo
+                st.session_state["df_movs_detalhadas"] = pd.DataFrame()
+                st.success("✅ Ciclo encerrado com sucesso! Novo saldo inicial gravado e movimentações diárias limpas.")
+                st.rerun()
+            else:
+                st.error("❌ Erro ao encerrar o ciclo no banco de dados. Verifique a conexão com o Supabase.")

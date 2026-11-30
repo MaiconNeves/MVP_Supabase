@@ -1,493 +1,637 @@
 import json
 import pandas as pd
-import streamlit as st
 import psycopg
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+import streamlit as st
 
 
-def _get_conn():
-    """Abre conexão direta com o PostgreSQL do Supabase usando st.secrets."""
-    db_url = st.secrets["SUPABASE_DB_URL"]
-    return psycopg.connect(db_url, autocommit=True)
+def get_conn():
+    db_url = str(st.secrets.get("DATABASE_URL", "")).strip()
+    if not db_url:
+        raise RuntimeError("DATABASE_URL não configurada nos Secrets do Streamlit.")
+    return psycopg.connect(db_url, row_factory=dict_row, prepare_threshold=None)
 
 
-def buscar_cliente_por_cnpj(cnpj: str):
-    cnpj_limpo = "".join(filter(str.isdigit, str(cnpj)))
-    with _get_conn() as conn, conn.cursor() as cur:
+# ==============================================================================
+# CLIENTES
+# ==============================================================================
+
+
+def listar_clientes() -> list[dict]:
+    with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT id, cnpj, razao_social, data_inventario_inicial
+            SELECT id::text, nome_loja, cnpj, telefone_whatsapp
             FROM public.clientes
-            WHERE cnpj = %s
-            LIMIT 1
+            ORDER BY nome_loja;
+            """
+        )
+        return cur.fetchall()
+
+
+def criar_cliente(nome_loja: str, cnpj: str = "", telefone: str = "") -> str:
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO public.clientes (nome_loja, cnpj, telefone_whatsapp)
+            VALUES (%s, %s, %s)
+            RETURNING id::text;
+            """,
+            (nome_loja.strip(), cnpj.strip(), telefone.strip()),
+        )
+        novo_id = cur.fetchone()["id"]
+        conn.commit()
+        return novo_id
+
+
+def buscar_cliente_por_cnpj(cnpj: str) -> dict | None:
+    cnpj_limpo = "".join(ch for ch in str(cnpj or "") if ch.isdigit())
+    if not cnpj_limpo:
+        return None
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id::text, nome_loja, cnpj, telefone_whatsapp
+            FROM public.clientes
+            WHERE regexp_replace(COALESCE(cnpj, ''), '[^0-9]', '', 'g') = %s
+            LIMIT 1;
             """,
             (cnpj_limpo,),
         )
-        row = cur.fetchone()
-        if not row:
-            return None
-        return {
-            "id": str(row[0]),
-            "cnpj": row[1],
-            "razao_social": row[2],
-            "data_inventario_inicial": row[3].isoformat() if row[3] else None,
-        }
+        return cur.fetchone()
 
 
-def criar_ou_atualizar_cliente(cnpj: str, razao_social: str, data_inventario_inicial: str = None):
-    cnpj_limpo = "".join(filter(str.isdigit, str(cnpj)))
-    with _get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO public.clientes (cnpj, razao_social, data_inventario_inicial)
-            VALUES (%s, %s, %s)
-            ON CONFLICT (cnpj) DO UPDATE SET
-                razao_social = EXCLUDED.razao_social,
-                data_inventario_inicial = COALESCE(EXCLUDED.data_inventario_inicial, public.clientes.data_inventario_inicial)
-            RETURNING id, cnpj, razao_social, data_inventario_inicial
-            """,
-            (cnpj_limpo, razao_social, data_inventario_inicial),
-        )
-        row = cur.fetchone()
-        return {
-            "id": str(row[0]),
-            "cnpj": row[1],
-            "razao_social": row[2],
-            "data_inventario_inicial": row[3].isoformat() if row[3] else None,
-        }
+def criar_ou_atualizar_cliente(nome_loja: str, cnpj: str = "", telefone: str = "") -> str:
+    existente = buscar_cliente_por_cnpj(cnpj)
+    if existente:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE public.clientes
+                SET nome_loja = COALESCE(NULLIF(%s, ''), nome_loja),
+                    telefone_whatsapp = COALESCE(NULLIF(%s, ''), telefone_whatsapp)
+                WHERE id = %s::uuid;
+                """,
+                (nome_loja.strip(), telefone.strip(), existente["id"]),
+            )
+            conn.commit()
+        return existente["id"]
+    return criar_cliente(nome_loja, cnpj, telefone)
+
+
+# ==============================================================================
+# PRODUTOS
+# ==============================================================================
 
 
 def carregar_produtos_cliente(cliente_id: str) -> pd.DataFrame:
-    colunas = [
-        "SKU", "Descrição", "Categoria", "UN_Medida", "Fator_Conversao",
-        "Estoque_Inicial", "Custo_Unitario", "Preco_Venda",
-        "Saidas_Acumuladas", "Dias_Disp_Acumulados",
-    ]
-    with _get_conn() as conn, conn.cursor() as cur:
+    with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT sku, descricao, categoria, un_medida, fator_conversao,
-                   estoque_inicial, custo_unitario, preco_venda,
-                   saidas_acumuladas, dias_disp_acumulados
+            SELECT
+                sku AS "SKU",
+                descricao AS "Descrição",
+                categoria AS "Categoria",
+                marca AS "Marca",
+                fator_conversao::float AS "Fator_Conversao",
+                qtd_inicial::float AS "Qtd Inicial",
+                saldo_atual::float AS "Saldo_Calculado",
+                custo_unitario::float AS "Custo_Unitario",
+                preco_venda::float AS "Preco_Venda",
+                saidas_acumuladas::float AS "Saidas_Acum_Ref",
+                dias_disp_acumulados::int AS "Dias_Disp_Acum_Ref"
             FROM public.produtos
-            WHERE cliente_id = %s
-            ORDER BY descricao
+            WHERE cliente_id = %s::uuid
+            ORDER BY descricao;
             """,
             (cliente_id,),
         )
         rows = cur.fetchall()
-        if not rows:
-            return pd.DataFrame(columns=colunas)
-        df = pd.DataFrame(rows, columns=colunas)
-        for col in ["Fator_Conversao", "Estoque_Inicial", "Custo_Unitario", "Preco_Venda", "Saidas_Acumuladas"]:
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
-        df["Dias_Disp_Acumulados"] = pd.to_numeric(df["Dias_Disp_Acumulados"], errors="coerce").fillna(0).astype(int)
-        return df
+    return pd.DataFrame(rows) if rows else pd.DataFrame()
 
 
 def salvar_produtos_upsert(cliente_id: str, df_produtos: pd.DataFrame):
     if df_produtos is None or df_produtos.empty:
         return
-    registros = []
-    for _, r in df_produtos.iterrows():
-        sku = str(r.get("SKU", "")).strip()
-        if not sku:
-            continue
-        registros.append((
-            cliente_id,
-            sku,
-            str(r.get("Descrição", "")).strip(),
-            str(r.get("Categoria", "Geral")).strip() or "Geral",
-            str(r.get("UN_Medida", "UN")).strip() or "UN",
-            float(r.get("Fator_Conversao", 1.0) or 1.0),
-            float(r.get("Estoque_Inicial", 0.0) or 0.0),
-            float(r.get("Custo_Unitario", 0.0) or 0.0),
-            float(r.get("Preco_Venda", 0.0) or 0.0),
-            float(r.get("Saidas_Acumuladas", 0.0) or 0.0),
-            int(r.get("Dias_Disp_Acumulados", 0) or 0),
-        ))
-    if not registros:
-        return
-    with _get_conn() as conn, conn.cursor() as cur:
-        cur.executemany(
-            """
-            INSERT INTO public.produtos (
-                cliente_id, sku, descricao, categoria, un_medida, fator_conversao,
-                estoque_inicial, custo_unitario, preco_venda,
-                saidas_acumuladas, dias_disp_acumulados
+
+    with get_conn() as conn, conn.cursor() as cur:
+        for _, r in df_produtos.iterrows():
+            sku = str(r.get("SKU", "")).strip()
+            if not sku or sku.lower() == "nan":
+                continue
+
+            desc = str(r.get("Descrição", "Item sem descrição") or "Item sem descrição").strip()
+            cat = str(r.get("Categoria", "Geral") or "Geral").strip()
+            marca = str(r.get("Marca", "Sem Marca") or "Sem Marca").strip()
+            fator = float(pd.to_numeric(r.get("Fator_Conversao", 1.0), errors="coerce") or 1.0)
+            qtd_ini = float(pd.to_numeric(r.get("Qtd Inicial", r.get("Qtd Física", 0.0)), errors="coerce") or 0.0)
+            saldo = float(pd.to_numeric(r.get("Saldo_Calculado", qtd_ini), errors="coerce") or 0.0)
+            custo = float(pd.to_numeric(r.get("Custo_Unitario", 0.0), errors="coerce") or 0.0)
+            preco = float(pd.to_numeric(r.get("Preco_Venda", 0.0), errors="coerce") or 0.0)
+
+            cur.execute(
+                """
+                INSERT INTO public.produtos (
+                    cliente_id, sku, descricao, categoria, marca,
+                    fator_conversao, qtd_inicial, saldo_atual,
+                    custo_unitario, preco_venda, atualizado_em
+                )
+                VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                ON CONFLICT (cliente_id, sku) DO UPDATE SET
+                    descricao = CASE WHEN EXCLUDED.descricao <> 'Item sem descrição' THEN EXCLUDED.descricao ELSE public.produtos.descricao END,
+                    categoria = CASE WHEN EXCLUDED.categoria <> 'Geral' THEN EXCLUDED.categoria ELSE public.produtos.categoria END,
+                    marca = CASE WHEN EXCLUDED.marca <> 'Sem Marca' THEN EXCLUDED.marca ELSE public.produtos.marca END,
+                    fator_conversao = EXCLUDED.fator_conversao,
+                    qtd_inicial = EXCLUDED.qtd_inicial,
+                    saldo_atual = EXCLUDED.saldo_atual,
+                    custo_unitario = CASE WHEN EXCLUDED.custo_unitario > 0 THEN EXCLUDED.custo_unitario ELSE public.produtos.custo_unitario END,
+                    preco_venda = CASE WHEN EXCLUDED.preco_venda > 0 THEN EXCLUDED.preco_venda ELSE public.produtos.preco_venda END,
+                    atualizado_em = now();
+                """,
+                (cliente_id, sku, desc, cat, marca, fator, qtd_ini, saldo, custo, preco),
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (cliente_id, sku) DO UPDATE SET
-                descricao = EXCLUDED.descricao,
-                categoria = EXCLUDED.categoria,
-                un_medida = EXCLUDED.un_medida,
-                fator_conversao = EXCLUDED.fator_conversao,
-                estoque_inicial = EXCLUDED.estoque_inicial,
-                custo_unitario = EXCLUDED.custo_unitario,
-                preco_venda = EXCLUDED.preco_venda,
-                saidas_acumuladas = EXCLUDED.saidas_acumuladas,
-                dias_disp_acumulados = EXCLUDED.dias_disp_acumulados,
-                atualizado_em = now()
-            """,
-            registros,
-        )
+        conn.commit()
 
 
-def listar_chaves_existentes_cliente(cliente_id: str) -> set:
-    with _get_conn() as conn, conn.cursor() as cur:
+# ==============================================================================
+# STAGE LEVE DE DEDUPLICAÇÃO DE XMLS (xmls_processados)
+# ==============================================================================
+
+
+def listar_chaves_existentes_cliente(cliente_id: str) -> dict[tuple[str, str], bool]:
+    """
+    Retorna {(chave_nfe, tipo): ciclo_fechado} a partir da tabela enxuta xmls_processados.
+    """
+    with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT chave_nfe
+            SELECT chave_nfe, tipo, COALESCE(ciclo_fechado, FALSE) AS ciclo_fechado
             FROM public.xmls_processados
-            WHERE cliente_id = %s
+            WHERE cliente_id = %s::uuid;
             """,
             (cliente_id,),
         )
-        return {str(row[0]).strip() for row in cur.fetchall() if row[0]}
+        rows = cur.fetchall()
+    return {(r["chave_nfe"], r["tipo"]): bool(r["ciclo_fechado"]) for r in rows}
 
 
-def registrar_chaves_xml_db(cliente_id: str, registros_chaves: list):
-    """Registra chaves processadas na tabela leve xmls_processados para deduplicação."""
+def registrar_chaves_xml_db(cliente_id: str, registros_chaves: list[tuple[str, str, str]]):
+    """
+    Insere (chave_nfe, tipo, data_emissao) na tabela xmls_processados.
+    """
     if not registros_chaves:
         return
-    linhas = []
-    for item in registros_chaves:
-        if isinstance(item, dict):
-            chave = str(item.get("chave_nfe", "")).strip()
-            tipo = str(item.get("tipo", "Saída")).strip()
-            data_em = str(item.get("data_emissao", ""))[:10]
-        else:
-            chave = str(item[0]).strip()
-            tipo = str(item[1]).strip() if len(item) > 1 else "Saída"
-            data_em = str(item[2])[:10] if len(item) > 2 else None
-        if chave and data_em:
-            linhas.append((cliente_id, chave, tipo, data_em))
-    if not linhas:
-        return
-    with _get_conn() as conn, conn.cursor() as cur:
+    with get_conn() as conn, conn.cursor() as cur:
         cur.executemany(
             """
-            INSERT INTO public.xmls_processados (cliente_id, chave_nfe, tipo, data_emissao)
-            VALUES (%s, %s, %s, %s)
-            ON CONFLICT (cliente_id, chave_nfe, tipo) DO NOTHING
+            INSERT INTO public.xmls_processados (cliente_id, chave_nfe, tipo, data_emissao, ciclo_fechado)
+            VALUES (%s::uuid, %s, %s, %s::date, FALSE)
+            ON CONFLICT (cliente_id, chave_nfe, tipo) DO NOTHING;
             """,
-            linhas,
+            [(cliente_id, ch, tp, dt) for ch, tp, dt in registros_chaves],
         )
+        conn.commit()
+
+
+# ==============================================================================
+# MOVIMENTAÇÕES DIÁRIAS CONSOLIDADAS EM JSONB (movimentacoes_diarias)
+# ==============================================================================
+
+
+def _garantir_estrutura_sku(item_dict: dict | None) -> dict:
+    base = dict(item_dict) if isinstance(item_dict, dict) else {}
+    return {
+        "desc": str(base.get("desc", "") or ""),
+        "un_ent": str(base.get("un_ent", "UN") or "UN"),
+        "fator": float(base.get("fator", 1.0) or 1.0),
+        "ent_orig": float(base.get("ent_orig", 0.0) or 0.0),
+        "ent_un": float(base.get("ent_un", 0.0) or 0.0),
+        "val_ent": float(base.get("val_ent", 0.0) or 0.0),
+        "sai_un": float(base.get("sai_un", 0.0) or 0.0),
+        "val_sai": float(base.get("val_sai", 0.0) or 0.0),
+        "qtd_docs": int(base.get("qtd_docs", 0) or 0),
+        "ajustes": list(base.get("ajustes", [])) if isinstance(base.get("ajustes"), list) else [],
+    }
+
+
+def salvar_movimentacoes_db(cliente_id: str, df_movs: pd.DataFrame):
+    """
+    Consolida os itens do DataFrame por (Data_Emissao, SKU) em memória e faz merge
+    no documento JSONB diário (movimentacoes_diarias), além de registrar as chaves
+    fiscais na stage xmls_processados.
+    """
+    if df_movs is None or df_movs.empty:
+        return
+
+    df = df_movs.copy()
+    df["dt_norm"] = pd.to_datetime(df.get("Data_Emissao"), errors="coerce").dt.strftime("%Y-%m-%d")
+    df = df[df["dt_norm"].notna()].copy()
+    if df.empty:
+        return
+
+    chaves_para_registrar = set()
+    por_dia: dict[str, dict[str, dict]] = {}
+
+    for idx, r in df.iterrows():
+        sku = str(r.get("SKU", "")).strip()
+        if not sku or sku.lower() == "nan":
+            continue
+
+        data_str = str(r["dt_norm"])
+        tipo = str(r.get("Tipo", "Saída")).strip()
+        modelo = str(r.get("Modelo", "55") or "55").strip()
+        chave_nfe = str(r.get("Chave_NFe", f"SEM_CHAVE_{idx}")).strip()
+        desc = str(r.get("Descrição", "") or "").strip()
+        un = str(r.get("Unidade", "UN") or "UN").strip().upper()
+        qtd_orig = float(pd.to_numeric(r.get("Quantidade_Original_XML", r.get("Quantidade", 0.0)), errors="coerce") or 0.0)
+        fator = float(pd.to_numeric(r.get("Fator_Aplicado", 1.0), errors="coerce") or 1.0)
+        qtd = float(pd.to_numeric(r.get("Quantidade", 0.0), errors="coerce") or 0.0)
+        val_tot = float(pd.to_numeric(r.get("Valor_Total", 0.0), errors="coerce") or 0.0)
+
+        if modelo != "AJ" and chave_nfe and not chave_nfe.startswith("SEM_CHAVE_"):
+            chaves_para_registrar.add((chave_nfe, tipo, data_str))
+
+        dia_skus = por_dia.setdefault(data_str, {})
+        entry = dia_skus.setdefault(sku, _garantir_estrutura_sku(None))
+        if desc and not entry["desc"]:
+            entry["desc"] = desc
+
+        if modelo == "AJ":
+            motivo = str(r.get("Participante", "Ajuste") or "Ajuste").strip()
+            entry["ajustes"].append({
+                "tipo": tipo,
+                "qtd": qtd,
+                "motivo": motivo,
+                "desc": desc,
+            })
+        elif tipo == "Entrada":
+            if un and un != "UN":
+                entry["un_ent"] = un
+            entry["fator"] = fator
+            entry["ent_orig"] += qtd_orig
+            entry["ent_un"] += qtd
+            entry["val_ent"] += val_tot
+            entry["_docs_set"] = entry.get("_docs_set", set()) | {chave_nfe}
+        else:
+            entry["sai_un"] += qtd
+            entry["val_sai"] += val_tot
+            entry["_docs_set"] = entry.get("_docs_set", set()) | {chave_nfe}
+
+    with get_conn() as conn, conn.cursor() as cur:
+        for data_str, novos_skus in por_dia.items():
+            cur.execute(
+                """
+                SELECT resumo_skus
+                FROM public.movimentacoes_diarias
+                WHERE cliente_id = %s::uuid
+                  AND data_emissao = %s::date
+                  AND ciclo_fechado = FALSE
+                FOR UPDATE;
+                """,
+                (cliente_id, data_str),
+            )
+            row = cur.fetchone()
+            atual_json = row["resumo_skus"] if row and isinstance(row["resumo_skus"], dict) else {}
+            if isinstance(atual_json, str):
+                atual_json = json.loads(atual_json)
+
+            for sku, novo in novos_skus.items():
+                docs_novos = len(novo.pop("_docs_set", set()))
+                existente = _garantir_estrutura_sku(atual_json.get(sku))
+
+                if novo["desc"]:
+                    existente["desc"] = novo["desc"]
+                if novo["un_ent"] and novo["un_ent"] != "UN":
+                    existente["un_ent"] = novo["un_ent"]
+                if novo["ent_orig"] > 0:
+                    existente["fator"] = novo["fator"]
+
+                existente["ent_orig"] = round(existente["ent_orig"] + novo["ent_orig"], 4)
+                existente["ent_un"] = round(existente["ent_un"] + novo["ent_un"], 4)
+                existente["val_ent"] = round(existente["val_ent"] + novo["val_ent"], 4)
+                existente["sai_un"] = round(existente["sai_un"] + novo["sai_un"], 4)
+                existente["val_sai"] = round(existente["val_sai"] + novo["val_sai"], 4)
+                existente["qtd_docs"] = int(existente["qtd_docs"] + docs_novos)
+                existente["ajustes"].extend(novo["ajustes"])
+
+                atual_json[sku] = existente
+
+            cur.execute(
+                """
+                INSERT INTO public.movimentacoes_diarias (
+                    cliente_id, data_emissao, ciclo_fechado, resumo_skus, atualizado_em
+                )
+                VALUES (%s::uuid, %s::date, FALSE, %s, now())
+                ON CONFLICT (cliente_id, data_emissao, ciclo_fechado) DO UPDATE SET
+                    resumo_skus = EXCLUDED.resumo_skus,
+                    atualizado_em = now();
+                """,
+                (cliente_id, data_str, Jsonb(atual_json)),
+            )
+
+        if chaves_para_registrar:
+            cur.executemany(
+                """
+                INSERT INTO public.xmls_processados (cliente_id, chave_nfe, tipo, data_emissao, ciclo_fechado)
+                VALUES (%s::uuid, %s, %s, %s::date, FALSE)
+                ON CONFLICT (cliente_id, chave_nfe, tipo) DO NOTHING;
+                """,
+                [(cliente_id, ch, tp, dt) for ch, tp, dt in chaves_para_registrar],
+            )
+
+        conn.commit()
 
 
 def carregar_movimentacoes_cliente(cliente_id: str) -> pd.DataFrame:
-    """Expande o JSONB diário em memória para manter 100% de compatibilidade com as abas atuais."""
-    colunas = [
-        "Tipo", "Data_Emissao", "Chave_NFe", "SKU", "Descrição",
-        "UN_Original", "Fator_Aplicado", "Qtd_Original", "Quantidade",
-        "Valor_Unitario", "Valor_Total", "Motivo", "Qtd_Docs_Dia",
-    ]
-    with _get_conn() as conn, conn.cursor() as cur:
+    """
+    Lê os registros JSONB de movimentacoes_diarias e reconstrói um DataFrame
+    tabular compatível com todas as abas do MVP (Conversão, Indicadores, Kardex e Ajustes).
+    """
+    with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT data_emissao, resumo_skus
+            SELECT data_emissao::text AS data_emissao, resumo_skus
             FROM public.movimentacoes_diarias
-            WHERE cliente_id = %s AND ciclo_fechado = FALSE
-            ORDER BY data_emissao
+            WHERE cliente_id = %s::uuid
+              AND COALESCE(ciclo_fechado, FALSE) = FALSE
+            ORDER BY data_emissao;
             """,
             (cliente_id,),
         )
         rows = cur.fetchall()
 
-    linhas_expandidas = []
-    for data_em, resumo in rows:
-        data_str = data_em.isoformat() if hasattr(data_em, "isoformat") else str(data_em)[:10]
+    if not rows:
+        return pd.DataFrame()
+
+    linhas = []
+    for r in rows:
+        data_str = r["data_emissao"]
+        resumo = r["resumo_skus"]
         if isinstance(resumo, str):
             resumo = json.loads(resumo)
         if not isinstance(resumo, dict):
             continue
 
-        for sku, info in resumo.items():
-            desc = info.get("desc", "")
-            un_ent = info.get("un_ent", "UN")
-            fator = float(info.get("fator", 1.0) or 1.0)
-            ent_orig = float(info.get("ent_orig", 0.0) or 0.0)
-            ent_un = float(info.get("ent_un", 0.0) or 0.0)
-            val_ent = float(info.get("val_ent", 0.0) or 0.0)
-            sai_un = float(info.get("sai_un", 0.0) or 0.0)
-            val_sai = float(info.get("val_sai", 0.0) or 0.0)
-            qtd_docs = int(info.get("qtd_docs", 1) or 1)
+        for sku, info_raw in resumo.items():
+            info = _garantir_estrutura_sku(info_raw)
+            desc = info["desc"] or f"Produto {sku}"
+            qtd_docs = max(1, int(info["qtd_docs"]))
 
-            if ent_un > 0 or ent_orig > 0:
-                v_unit_ent = (val_ent / ent_un) if ent_un > 0 else 0.0
-                linhas_expandidas.append({
-                    "Tipo": "Entrada",
-                    "Data_Emissao": data_str,
-                    "Chave_NFe": f"CONSOLIDADO_{data_str}",
-                    "SKU": str(sku),
-                    "Descrição": desc,
-                    "UN_Original": un_ent,
-                    "Fator_Aplicado": fator,
-                    "Qtd_Original": ent_orig,
-                    "Quantidade": ent_un,
-                    "Valor_Unitario": v_unit_ent,
-                    "Valor_Total": val_ent,
-                    "Motivo": "",
-                    "Qtd_Docs_Dia": qtd_docs,
-                })
-
-            if sai_un > 0:
-                v_unit_sai = (val_sai / sai_un) if sai_un > 0 else 0.0
-                linhas_expandidas.append({
-                    "Tipo": "Saída",
-                    "Data_Emissao": data_str,
-                    "Chave_NFe": f"CONSOLIDADO_{data_str}",
-                    "SKU": str(sku),
-                    "Descrição": desc,
-                    "UN_Original": "UN",
-                    "Fator_Aplicado": 1.0,
-                    "Qtd_Original": sai_un,
-                    "Quantidade": sai_un,
-                    "Valor_Unitario": v_unit_sai,
-                    "Valor_Total": val_sai,
-                    "Motivo": "",
-                    "Qtd_Docs_Dia": qtd_docs,
-                })
-
-            for aj in info.get("ajustes", []):
-                qtd_aj = float(aj.get("qtd", 0.0) or 0.0)
-                if qtd_aj > 0:
-                    linhas_expandidas.append({
-                        "Tipo": aj.get("tipo", "Saída"),
+            if info["ent_un"] > 0 or info["ent_orig"] > 0:
+                val_unit_ent = (info["val_ent"] / info["ent_un"]) if info["ent_un"] > 0 else 0.0
+                linhas.append(
+                    {
+                        "Chave_NFe": f"DIA_{data_str}_{sku}_ENT",
+                        "Item": "1",
+                        "Tipo": "Entrada",
+                        "Modelo": "55",
                         "Data_Emissao": data_str,
-                        "Chave_NFe": f"AJUSTE_{data_str}",
+                        "Data": data_str,
                         "SKU": str(sku),
                         "Descrição": desc,
-                        "UN_Original": "UN",
+                        "Unidade": info["un_ent"],
+                        "Quantidade_Original_XML": info["ent_orig"],
+                        "Fator_Aplicado": info["fator"],
+                        "Quantidade": info["ent_un"],
+                        "Valor_Unitario": val_unit_ent,
+                        "Valor_Total": info["val_ent"],
+                        "Qtd_Docs_Dia": qtd_docs,
+                        "Participante": "",
+                    }
+                )
+
+            if info["sai_un"] > 0:
+                val_unit_sai = (info["val_sai"] / info["sai_un"]) if info["sai_un"] > 0 else 0.0
+                linhas.append(
+                    {
+                        "Chave_NFe": f"DIA_{data_str}_{sku}_SAI",
+                        "Item": "1",
+                        "Tipo": "Saída",
+                        "Modelo": "65",
+                        "Data_Emissao": data_str,
+                        "Data": data_str,
+                        "SKU": str(sku),
+                        "Descrição": desc,
+                        "Unidade": "UN",
+                        "Quantidade_Original_XML": info["sai_un"],
                         "Fator_Aplicado": 1.0,
-                        "Qtd_Original": qtd_aj,
-                        "Quantidade": qtd_aj,
+                        "Quantidade": info["sai_un"],
+                        "Valor_Unitario": val_unit_sai,
+                        "Valor_Total": info["val_sai"],
+                        "Qtd_Docs_Dia": qtd_docs,
+                        "Participante": "",
+                    }
+                )
+
+            for idx_aj, aj in enumerate(info["ajustes"], start=1):
+                linhas.append(
+                    {
+                        "Chave_NFe": f"AJ_{data_str}_{sku}_{idx_aj}",
+                        "Item": str(idx_aj),
+                        "Tipo": str(aj.get("tipo", "Saída")),
+                        "Modelo": "AJ",
+                        "Data_Emissao": data_str,
+                        "Data": data_str,
+                        "SKU": str(sku),
+                        "Descrição": str(aj.get("desc", desc) or desc),
+                        "Unidade": "UN",
+                        "Quantidade_Original_XML": float(aj.get("qtd", 0.0)),
+                        "Fator_Aplicado": 1.0,
+                        "Quantidade": float(aj.get("qtd", 0.0)),
                         "Valor_Unitario": 0.0,
                         "Valor_Total": 0.0,
-                        "Motivo": aj.get("motivo", "Ajuste Manual"),
                         "Qtd_Docs_Dia": 1,
-                    })
-
-    if not linhas_expandidas:
-        return pd.DataFrame(columns=colunas)
-    return pd.DataFrame(linhas_expandidas, columns=colunas)
-
-
-def salvar_movimentacoes_db(cliente_id: str, df_novas: pd.DataFrame):
-    """Consolida as novas movimentações por (Data_Emissao, SKU) dentro do JSONB diário."""
-    if df_novas is None or df_novas.empty:
-        return
-
-    df_work = df_novas.copy()
-    df_work["Data_Norm"] = df_work["Data_Emissao"].astype(str).str.slice(0, 10)
-    datas_unicas = sorted(df_work["Data_Norm"].dropna().unique().tolist())
-
-    with _get_conn() as conn, conn.cursor() as cur:
-        for data_str in datas_unicas:
-            if not data_str or data_str == "NaT":
-                continue
-            cur.execute(
-                """
-                SELECT resumo_skus
-                FROM public.movimentacoes_diarias
-                WHERE cliente_id = %s AND data_emissao = %s AND ciclo_fechado = FALSE
-                LIMIT 1
-                """,
-                (cliente_id, data_str),
-            )
-            row = cur.fetchone()
-            resumo = row[0] if (row and isinstance(row[0], dict)) else (json.loads(row[0]) if row and row[0] else {})
-
-            df_dia = df_work[df_work["Data_Norm"] == data_str]
-            for _, r in df_dia.iterrows():
-                sku = str(r.get("SKU", "")).strip()
-                if not sku:
-                    continue
-                if sku not in resumo:
-                    resumo[sku] = {
-                        "desc": str(r.get("Descrição", "")).strip(),
-                        "un_ent": "UN",
-                        "fator": 1.0,
-                        "ent_orig": 0.0,
-                        "ent_un": 0.0,
-                        "val_ent": 0.0,
-                        "sai_un": 0.0,
-                        "val_sai": 0.0,
-                        "qtd_docs": 0,
-                        "ajustes": [],
+                        "Participante": str(aj.get("motivo", "Ajuste")),
                     }
-                item = resumo[sku]
-                if not item.get("desc") and r.get("Descrição"):
-                    item["desc"] = str(r.get("Descrição")).strip()
+                )
 
-                tipo = str(r.get("Tipo", "Saída")).strip()
-                qtd = float(r.get("Quantidade", 0.0) or 0.0)
-                qtd_orig = float(r.get("Qtd_Original", qtd) or qtd)
-                val_tot = float(r.get("Valor_Total", 0.0) or 0.0)
-                motivo = str(r.get("Motivo", "") or "").strip()
-
-                if motivo:
-                    item.setdefault("ajustes", []).append({
-                        "tipo": tipo,
-                        "qtd": qtd,
-                        "motivo": motivo,
-                    })
-                elif tipo == "Entrada":
-                    un_orig = str(r.get("UN_Original", "UN") or "UN").strip()
-                    fator = float(r.get("Fator_Aplicado", 1.0) or 1.0)
-                    item["un_ent"] = un_orig
-                    item["fator"] = fator
-                    item["ent_orig"] = float(item.get("ent_orig", 0.0)) + qtd_orig
-                    item["ent_un"] = float(item.get("ent_un", 0.0)) + qtd
-                    item["val_ent"] = float(item.get("val_ent", 0.0)) + val_tot
-                    item["qtd_docs"] = int(item.get("qtd_docs", 0)) + 1
-                else:
-                    item["sai_un"] = float(item.get("sai_un", 0.0)) + qtd
-                    item["val_sai"] = float(item.get("val_sai", 0.0)) + val_tot
-                    item["qtd_docs"] = int(item.get("qtd_docs", 0)) + 1
-
-            cur.execute(
-                """
-                INSERT INTO public.movimentacoes_diarias (cliente_id, data_emissao, ciclo_fechado, resumo_skus)
-                VALUES (%s, %s, FALSE, %s)
-                ON CONFLICT (cliente_id, data_emissao, ciclo_fechado) DO UPDATE SET
-                    resumo_skus = EXCLUDED.resumo_skus,
-                    atualizado_em = now()
-                """,
-                (cliente_id, data_str, Jsonb(resumo)),
-            )
+    return pd.DataFrame(linhas) if linhas else pd.DataFrame()
 
 
-def atualizar_fatores_conversao_db(cliente_id: str, df_conversao: pd.DataFrame):
-    """Atualiza fatores no cadastro de produtos e recalcula ent_un diretamente no JSONB diário."""
-    if df_conversao is None or df_conversao.empty:
+def atualizar_fatores_conversao_db(cliente_id: str, mapa_fatores: dict[str, float]):
+    """
+    Atualiza o fator de conversão em public.produtos e recalcula ent_un
+    diretamente dentro do JSONB de movimentacoes_diarias abertas.
+    """
+    if not mapa_fatores:
         return
 
-    mapa_fatores = {}
-    with _get_conn() as conn, conn.cursor() as cur:
-        for _, r in df_conversao.iterrows():
-            sku = str(r.get("SKU", "")).strip()
-            if not sku:
-                continue
-            novo_fator = float(r.get("Fator_Conversao", 1.0) or 1.0)
-            novo_custo = float(r.get("Custo_Unitario", 0.0) or 0.0)
-            mapa_fatores[sku] = novo_fator
+    mapa_limpo = {
+        str(k).strip(): max(1.0, float(v or 1.0))
+        for k, v in mapa_fatores.items()
+        if str(k).strip()
+    }
 
+    with get_conn() as conn, conn.cursor() as cur:
+        for sku, fator in mapa_limpo.items():
             cur.execute(
                 """
                 UPDATE public.produtos
-                SET fator_conversao = %s,
-                    custo_unitario = CASE WHEN %s > 0 THEN %s ELSE custo_unitario END,
-                    atualizado_em = now()
-                WHERE cliente_id = %s AND sku = %s
+                SET fator_conversao = %s, atualizado_em = now()
+                WHERE cliente_id = %s::uuid AND sku = %s;
                 """,
-                (novo_fator, novo_custo, novo_custo, cliente_id, sku),
+                (fator, cliente_id, sku),
             )
-
-        if not mapa_fatores:
-            return
 
         cur.execute(
             """
             SELECT data_emissao, resumo_skus
             FROM public.movimentacoes_diarias
-            WHERE cliente_id = %s AND ciclo_fechado = FALSE
+            WHERE cliente_id = %s::uuid
+              AND COALESCE(ciclo_fechado, FALSE) = FALSE
+            FOR UPDATE;
             """,
             (cliente_id,),
         )
         dias = cur.fetchall()
-        for data_em, resumo in dias:
+
+        for d in dias:
+            resumo = d["resumo_skus"]
             if isinstance(resumo, str):
                 resumo = json.loads(resumo)
             if not isinstance(resumo, dict):
                 continue
+
             alterou = False
-            for sku, novo_fator in mapa_fatores.items():
+            for sku, novo_fator in mapa_limpo.items():
                 if sku in resumo:
-                    ent_orig = float(resumo[sku].get("ent_orig", 0.0) or 0.0)
-                    if ent_orig > 0:
-                        resumo[sku]["fator"] = novo_fator
-                        resumo[sku]["ent_un"] = ent_orig * novo_fator
+                    item = _garantir_estrutura_sku(resumo[sku])
+                    if item["ent_orig"] > 0 or item["ent_un"] > 0:
+                        base_orig = item["ent_orig"] if item["ent_orig"] > 0 else (item["ent_un"] / max(1.0, item["fator"]))
+                        item["ent_orig"] = round(base_orig, 4)
+                        item["fator"] = novo_fator
+                        item["ent_un"] = round(base_orig * novo_fator, 4)
+                        resumo[sku] = item
                         alterou = True
+
             if alterou:
                 cur.execute(
                     """
                     UPDATE public.movimentacoes_diarias
                     SET resumo_skus = %s, atualizado_em = now()
-                    WHERE cliente_id = %s AND data_emissao = %s AND ciclo_fechado = FALSE
+                    WHERE cliente_id = %s::uuid
+                      AND data_emissao = %s
+                      AND ciclo_fechado = FALSE;
                     """,
-                    (Jsonb(resumo), cliente_id, data_em),
+                    (Jsonb(resumo), cliente_id, d["data_emissao"]),
                 )
+
+        conn.commit()
+
+
+# ==============================================================================
+# FECHAMENTO E RESET DE CICLO
+# ==============================================================================
+
+
+def registrar_fechamento_ciclo_db(cliente_id: str, df_ind: pd.DataFrame, resumo_kpi: dict):
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO public.fechamentos_ciclo (
+                cliente_id, dias_periodo, faturamento_total,
+                valor_estoque_total, qtd_ruptura, perda_ruptura_total
+            )
+            VALUES (%s::uuid, %s, %s, %s, %s, %s);
+            """,
+            (
+                cliente_id,
+                int(resumo_kpi.get("dias_periodo", 30)),
+                float(resumo_kpi.get("faturamento_total", 0.0)),
+                float(resumo_kpi.get("valor_estoque_total", 0.0)),
+                int(resumo_kpi.get("qtd_ruptura", 0)),
+                float(resumo_kpi.get("perda_ruptura_total", 0.0)),
+            ),
+        )
+        for _, r in df_ind.iterrows():
+            sku = str(r.get("SKU", "")).strip()
+            if not sku or sku.lower() == "nan":
+                continue
+            saldo_novo = max(0.0, float(pd.to_numeric(r.get("Saldo_Calculado", 0.0), errors="coerce") or 0.0))
+            desc = str(r.get("Descrição", "Item sem descrição") or "Item sem descrição").strip()
+            cat = str(r.get("Categoria", "Geral") or "Geral").strip()
+            marca = str(r.get("Marca", "Sem Marca") or "Sem Marca").strip()
+            fator = float(pd.to_numeric(r.get("Fator_Conversao", 1.0), errors="coerce") or 1.0)
+            custo = float(pd.to_numeric(r.get("Custo_Unitario", 0.0), errors="coerce") or 0.0)
+            preco = float(pd.to_numeric(r.get("Preco_Venda", 0.0), errors="coerce") or 0.0)
+            saidas_acum = float(pd.to_numeric(r.get("Saidas_Acumuladas", 0.0), errors="coerce") or 0.0)
+            dias_acum = int(pd.to_numeric(r.get("Dias_Disp_Acumulados", 0), errors="coerce") or 0)
+            cur.execute(
+                """
+                INSERT INTO public.produtos (
+                    cliente_id, sku, descricao, categoria, marca,
+                    fator_conversao, qtd_inicial, saldo_atual,
+                    custo_unitario, preco_venda,
+                    saidas_acumuladas, dias_disp_acumulados, atualizado_em
+                )
+                VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                ON CONFLICT (cliente_id, sku) DO UPDATE SET
+                    qtd_inicial = EXCLUDED.qtd_inicial,
+                    saldo_atual = EXCLUDED.saldo_atual,
+                    saidas_acumuladas = EXCLUDED.saidas_acumuladas,
+                    dias_disp_acumulados = EXCLUDED.dias_disp_acumulados,
+                    atualizado_em = now();
+                """,
+                (
+                    cliente_id,
+                    sku,
+                    desc,
+                    cat,
+                    marca,
+                    fator,
+                    saldo_novo,
+                    saldo_novo,
+                    custo,
+                    preco,
+                    saidas_acum,
+                    dias_acum,
+                ),
+            )
+
+        # Remove os documentos JSONB diários do ciclo encerrado para economizar espaço
+        cur.execute(
+            """
+            DELETE FROM public.movimentacoes_diarias
+            WHERE cliente_id = %s::uuid
+              AND COALESCE(ciclo_fechado, FALSE) = FALSE;
+            """,
+            (cliente_id,),
+        )
+        # Marca as chaves fiscais na stage como pertencentes a ciclo encerrado
+        cur.execute(
+            """
+            UPDATE public.xmls_processados
+            SET ciclo_fechado = TRUE
+            WHERE cliente_id = %s::uuid
+              AND COALESCE(ciclo_fechado, FALSE) = FALSE;
+            """,
+            (cliente_id,),
+        )
+        conn.commit()
+
+
+def encerrar_ciclo_e_resetar_movimentacoes_db(cliente_id: str, df_ind: pd.DataFrame, resumo_kpi: dict):
+    registrar_fechamento_ciclo_db(cliente_id, df_ind, resumo_kpi)
 
 
 def arquivar_movimentacoes_abertas(cliente_id: str):
-    """Limpa as movimentações diárias abertas e chaves de XML ao reiniciar o estoque inicial."""
-    with _get_conn() as conn, conn.cursor() as cur:
+    with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
             DELETE FROM public.movimentacoes_diarias
-            WHERE cliente_id = %s AND ciclo_fechado = FALSE
+            WHERE cliente_id = %s::uuid
+              AND COALESCE(ciclo_fechado, FALSE) = FALSE;
             """,
             (cliente_id,),
         )
         cur.execute(
             """
-            DELETE FROM public.xmls_processados
-            WHERE cliente_id = %s
+            UPDATE public.xmls_processados
+            SET ciclo_fechado = TRUE
+            WHERE cliente_id = %s::uuid
+              AND COALESCE(ciclo_fechado, FALSE) = FALSE;
             """,
             (cliente_id,),
         )
-
-
-def encerrar_ciclo_e_resetar_movimentacoes_db(
-    cliente_id: str,
-    df_fechamento: pd.DataFrame,
-    nova_data_inventario: str,
-):
-    """Grava os novos saldos/acumulados em produtos e limpa as movimentações diárias do ciclo encerrado."""
-    with _get_conn() as conn, conn.cursor() as cur:
-        if df_fechamento is not None and not df_fechamento.empty:
-            for _, r in df_fechamento.iterrows():
-                sku = str(r.get("SKU", "")).strip()
-                if not sku:
-                    continue
-                novo_est = float(r.get("Estoque_Final_Calculado", r.get("Estoque_Inicial", 0.0)) or 0.0)
-                saidas_acum = float(r.get("Saidas_Acumuladas_Total", r.get("Saidas_Acumuladas", 0.0)) or 0.0)
-                dias_acum = int(r.get("Dias_Disp_Acumulados_Total", r.get("Dias_Disp_Acumulados", 0)) or 0)
-
-                cur.execute(
-                    """
-                    UPDATE public.produtos
-                    SET estoque_inicial = %s,
-                        saidas_acumuladas = %s,
-                        dias_disp_acumulados = %s,
-                        atualizado_em = now()
-                    WHERE cliente_id = %s AND sku = %s
-                    """,
-                    (novo_est, saidas_acum, dias_acum, cliente_id, sku),
-                )
-
-        cur.execute(
-            """
-            UPDATE public.clientes
-            SET data_inventario_inicial = %s
-            WHERE id = %s
-            """,
-            (nova_data_inventario, cliente_id),
-        )
-
-        cur.execute(
-            """
-            DELETE FROM public.movimentacoes_diarias
-            WHERE cliente_id = %s AND ciclo_fechado = FALSE
-            """,
-            (cliente_id,),
-        )
-
-        cur.execute(
-            """
-            DELETE FROM public.xmls_processados
-            WHERE cliente_id = %s AND data_emissao < %s
-            """,
-            (cliente_id, nova_data_inventario),
-        )
+        conn.commit()

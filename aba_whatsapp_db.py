@@ -40,7 +40,8 @@ def montar_resumo_executivo(nome_loja: str, responsavel: str, df_ind: pd.DataFra
 
         linhas = [
             f"🚨 *ALERTA DE RUPTURA — {nome_loja.upper()}*",
-            f"{saudacao} Estes itens estão ZERADOS / EM RUPTURA agora:\n",
+            f"{saudacao} Estes itens estão ZERADOS / EM RUPTURA agora:
+",
         ]
         for _, r in criticos.iterrows():
             dmd = float(r["DMD"])
@@ -53,7 +54,8 @@ def montar_resumo_executivo(nome_loja: str, responsavel: str, df_ind: pd.DataFra
 
             linhas.append(f"• *{r.get('Descrição', r.get('SKU', 'Produto'))}* (Curva {curva})")
             linhas.append(f"  Venda média: {dmd:.2f}/dia | Sugestão compra: *{sug} un*")
-        return "\n".join(linhas)
+        return "
+".join(linhas)
 
     elif tipo_resumo == "📦 Estoque Parado / Gôndola":
         parados = (
@@ -66,11 +68,13 @@ def montar_resumo_executivo(nome_loja: str, responsavel: str, df_ind: pd.DataFra
 
         linhas = [
             f"📦 *ITENS PARADOS — {nome_loja.upper()}*",
-            f"{saudacao} Itens com saldo em estoque mas sem vendas no período:\n",
+            f"{saudacao} Itens com saldo em estoque mas sem vendas no período:
+",
         ]
         for _, r in parados.iterrows():
             linhas.append(f"• {r.get('Descrição', r.get('SKU', 'Produto'))} — Saldo: *{r['Saldo_Calculado']:.0f} un*")
-        return "\n".join(linhas)
+        return "
+".join(linhas)
 
     else:
         total_skus = len(df)
@@ -80,15 +84,18 @@ def montar_resumo_executivo(nome_loja: str, responsavel: str, df_ind: pd.DataFra
 
         linhas = [
             f"📊 *RESUMO EXECUTIVO — {nome_loja.upper()}*",
-            f"{saudacao} Confira o raio-X rápido do estoque:\n",
+            f"{saudacao} Confira o raio-X rápido do estoque:
+",
             f"• EANs monitorados: *{total_skus}*",
             f"• Em Ruptura (Comprar urgente): *{em_ruptura} itens*",
-            f"• Parados (Conferir gôndola): *{parados} itens*\n",
+            f"• Parados (Conferir gôndola): *{parados} itens*
+",
             "🏆 *Mais vendidos do período:*",
         ]
         for _, r in top_venda.iterrows():
             linhas.append(f"  - {r.get('Descrição', r.get('SKU', ''))} ({int(r['Total_Saidas'])} un)")
-        return "\n".join(linhas)
+        return "
+".join(linhas)
 
 
 def _preparar_csv_proximo_ciclo(df_fonte: pd.DataFrame) -> bytes:
@@ -183,7 +190,7 @@ def renderizar_aba_fechamento(loja_nome_padrao: str = "Loja 01 - Matriz"):
     st.divider()
     st.subheader("2. Encerrar Ciclo no Supabase ou Baixar Backup (.CSV)")
     st.caption(
-        "Ao encerrar o ciclo na nuvem, o **Saldo Atual** vira automaticamente a **Qtd Inicial** do próximo período no Supabase."
+        "Ao encerrar o ciclo na nuvem, o **Saldo Atual** vira automaticamente a **Qtd Inicial** do próximo período e as movimentações diárias antigas são limpas automaticamente."
     )
 
     b_cloud, b_csv = st.columns(2)
@@ -200,8 +207,8 @@ def renderizar_aba_fechamento(loja_nome_padrao: str = "Loja 01 - Matriz"):
                 "perda_ruptura_total": float(df_fonte["Perda_Financeira_Hist"].sum()) if "Perda_Financeira_Hist" in df_fonte.columns else 0.0,
             }
             registrar_fechamento_ciclo_db(cliente_id, df_fonte, resumo_kpi)
-            # Limpa estado atual para forçar recarga limpa do novo ciclo com Qtd Inicial = Saldo Anterior
             st.session_state["cliente_id_ativo"] = None
+            st.session_state["df_movs_detalhadas"] = pd.DataFrame()
             st.success("✅ Ciclo encerrado no Supabase! O saldo final já virou a Qtd Inicial do novo ciclo.")
             st.rerun()
 

@@ -65,12 +65,12 @@ def _carregar_dados_cliente_na_sessao(cliente_id: str):
     st.session_state["itens_coletados"] = {}
     df_prod = carregar_produtos_cliente(cliente_id)
     df_movs = carregar_movimentacoes_cliente(cliente_id)
+    chaves_db = listar_chaves_existentes_cliente(cliente_id)
 
     st.session_state["df_movs_detalhadas"] = df_movs
-    if not df_movs.empty and "Chave_NFe" in df_movs.columns and "Tipo" in df_movs.columns:
-        st.session_state["chaves_xml_lidas"] = set(zip(df_movs["Chave_NFe"], df_movs["Tipo"]))
-    else:
-        st.session_state["chaves_xml_lidas"] = set()
+    st.session_state["chaves_xml_lidas"] = {
+        chave_tipo for chave_tipo, fechado in chaves_db.items() if not fechado
+    }
 
     if not df_prod.empty:
         st.session_state["ponto_partida"] = {
@@ -127,8 +127,8 @@ def _carregar_planilha_universal(arquivo) -> pd.DataFrame:
             primeira_linha = linhas[0] if linhas else ""
             if ";" in primeira_linha:
                 sep = ";"
-            elif "\t" in primeira_linha:
-                sep = "\t"
+            elif "	" in primeira_linha:
+                sep = "	"
             else:
                 sep = ","
             return pd.read_csv(io.StringIO(texto), sep=sep, dtype=str)
@@ -453,7 +453,7 @@ def _renderizar_etapa_1_ponto_partida():
 def _renderizar_etapa_2_xmls():
     st.header("2. Processamento de XMLs (Cruzamento por EAN)")
     st.caption(
-        "Suba os arquivos XML individuais ou pacotes (.ZIP). As notas são gravadas no Supabase sem duplicar notas já importadas."
+        "Suba os arquivos XML individuais ou pacotes (.ZIP). As notas são consolidadas por dia em JSONB no Supabase sem duplicar notas já importadas."
     )
 
     if "msg_sucesso_xml" in st.session_state:
@@ -486,12 +486,13 @@ def _renderizar_etapa_2_xmls():
             st.error("Selecione um cliente na barra lateral primeiro.")
             return
 
-        with st.spinner("Verificando notas já importadas, salvando no Supabase e consolidando..."):
+        with st.spinner("Verificando notas já importadas, agrupando por dia em JSONB e salvando no Supabase..."):
             chaves_no_banco = listar_chaves_existentes_cliente(cliente_id)
             todos_itens = []
             chaves_vistas_lote = set()
             qtd_duplicadas_abertas = 0
             qtd_duplicadas_arquivadas = 0
+            notas_novas_lidas = 0
 
             for arq_nome, arq_bytes in _extrair_arquivos_xml(files_entrada or []):
                 chave, itens = _ler_xml_nfe_nfce(arq_bytes, arq_nome)
@@ -507,6 +508,7 @@ def _renderizar_etapa_2_xmls():
                         qtd_duplicadas_abertas += 1
                     continue
 
+                notas_novas_lidas += 1
                 for it in itens:
                     it["Tipo"] = "Entrada"
                     todos_itens.append(it)
@@ -525,6 +527,7 @@ def _renderizar_etapa_2_xmls():
                         qtd_duplicadas_abertas += 1
                     continue
 
+                notas_novas_lidas += 1
                 for it in itens:
                     it["Tipo"] = "Saída"
                     todos_itens.append(it)
@@ -575,8 +578,10 @@ def _renderizar_etapa_2_xmls():
                 df_novas_movs.loc[mask_ent, "Valor_Unitario"] / df_novas_movs.loc[mask_ent, "Fator_Aplicado"]
             )
 
+            # Grava na stage xmls_processados e consolida no JSONB de movimentacoes_diarias
             salvar_movimentacoes_db(cliente_id, df_novas_movs)
             df_cons, df_movs = _recalcular_consolidado_cliente(cliente_id)
+            chaves_atualizadas = listar_chaves_existentes_cliente(cliente_id)
 
             if df_movs.empty or "Tipo" not in df_movs.columns:
                 st.session_state["xml_uploader_iteracao"] = iter_up + 1
@@ -592,16 +597,14 @@ def _renderizar_etapa_2_xmls():
 
             st.session_state["df_xml_consolidado"] = df_cons
             st.session_state["df_movs_detalhadas"] = df_movs
-            st.session_state["chaves_xml_lidas"] = set(
-                zip(df_movs["Chave_NFe"], df_movs["Tipo"])
-            )
+            st.session_state["chaves_xml_lidas"] = {
+                chave_tipo for chave_tipo, fechado in chaves_atualizadas.items() if not fechado
+            }
 
-            qtd_itens_saida = len(df_movs[df_movs["Tipo"] == "Saída"])
-            qtd_itens_entrada = len(df_movs[df_movs["Tipo"] == "Entrada"])
             st.session_state["xml_uploader_iteracao"] = iter_up + 1
             st.session_state["msg_sucesso_xml"] = (
-                f"Salvo no Supabase! {len(st.session_state['chaves_xml_lidas'])} nota(s) "
-                f"({qtd_itens_entrada} linhas de entrada e {qtd_itens_saida} linhas de saída) — {len(df_cons)} EANs consolidados."
+                f"Salvo no Supabase! +{notas_novas_lidas} nota(s) nova(s) consolidada(s) em JSONB "
+                f"(Total ativo no ciclo: {len(st.session_state['chaves_xml_lidas'])} nota(s) — {len(df_cons)} EANs)."
             )
             if total_duplicadas > 0:
                 st.session_state["msg_aviso_xml"] = (
@@ -716,7 +719,7 @@ def _recalcular_consolidado_cliente(cliente_id: str):
 
 
 def _gravar_ajuste_estoque(cliente_id: str, sku: str, desc: str, tipo_mov: str, qtd: float, motivo: str, obs: str):
-    """Registra movimentação de ajuste (Modelo='AJ') no Supabase sem distorcer a DMD."""
+    """Registra movimentação de ajuste (Modelo='AJ') no JSONB diário do Supabase sem distorcer a DMD."""
     agora = datetime.now()
     chave_aj = f"AJ-{agora.strftime('%Y%m%d%H%M%S%f')[:18]}"
     texto_obs = f"[{motivo}] {obs}".strip()
@@ -891,12 +894,18 @@ def main():
 
         st.divider()
         st.info(
-            "Fluxo Recomendado:\n"
-            "1. Defina o Ponto de Partida (EAN)\n"
-            "2. Processe os XMLs\n"
-            "3. Ajuste Caixas → Unidades\n"
-            "4. Analise Compras e Rupturas\n"
-            "5. Registre Ajustes e Quebras\n"
+            "Fluxo Recomendado:
+"
+            "1. Defina o Ponto de Partida (EAN)
+"
+            "2. Processe os XMLs
+"
+            "3. Ajuste Caixas → Unidades
+"
+            "4. Analise Compras e Rupturas
+"
+            "5. Registre Ajustes e Quebras
+"
             "6. Feche o Ciclo na Nuvem"
         )
 

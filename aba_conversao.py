@@ -4,7 +4,6 @@ import pandas as pd
 import streamlit as st
 from db_supabase import (
     atualizar_fatores_conversao_db,
-    salvar_movimentacoes_db,
     salvar_produtos_upsert,
 )
 
@@ -127,10 +126,9 @@ def _persistir_conversao_nuvem(mapa_fatores: dict[str, float], novo_consolidado:
     cliente_id = st.session_state.get("cliente_id_ativo")
     if not cliente_id:
         return
+    # Atualiza o fator no cadastro de produtos e recalcula diretamente dentro do JSONB diário
     atualizar_fatores_conversao_db(cliente_id, mapa_fatores)
     salvar_produtos_upsert(cliente_id, novo_consolidado)
-    if novas_movs is not None and not novas_movs.empty:
-        salvar_movimentacoes_db(cliente_id, novas_movs)
 
 
 def renderizar_aba_conversao():

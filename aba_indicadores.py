@@ -44,6 +44,8 @@ def _reconstruir_kardex_diario(
     Reconstrói o extrato diário (Kardex) de cada SKU dentro da janela analisada
     aplicando a Regra Ouro de disponibilidade e ruptura, além de calcular
     os dias consecutivos recentes com estoque disponível e sem venda.
+    Compatível tanto com o formato consolidado em JSONB (coluna Qtd_Docs_Dia)
+    quanto com XMLs recém-carregados em memória.
     """
     n_dias = max(int(dias_periodo), 1)
     datas_mov = pd.Series(dtype="datetime64[ns]")
@@ -65,11 +67,14 @@ def _reconstruir_kardex_diario(
     total_dias_calendario = len(datas_str)
 
     mov_agrupado = {}
+    docs_por_sku_dia = {}
+
     if df_movs is not None and not df_movs.empty and "Data_Emissao" in df_movs.columns:
         df_m = df_movs.copy()
         df_m["SKU"] = df_m["SKU"].astype(str).str.strip()
         df_m["Data_Norm"] = pd.to_datetime(df_m["Data_Emissao"], errors="coerce").dt.strftime("%Y-%m-%d")
         df_m = df_m.dropna(subset=["Data_Norm"])
+
         piv = (
             df_m.groupby(["SKU", "Data_Norm", "Tipo"], as_index=False)["Quantidade"]
             .sum()
@@ -82,6 +87,23 @@ def _reconstruir_kardex_diario(
                 mov_agrupado[chave]["Entrada"] += float(row.Quantidade)
             elif row.Tipo == "Saída":
                 mov_agrupado[chave]["Saída"] += float(row.Quantidade)
+
+        # Contagem de Notas/Cupons no Dia (prioriza Qtd_Docs_Dia vindo do JSONB)
+        if "Qtd_Docs_Dia" in df_m.columns:
+            df_m["Qtd_Docs_Dia"] = pd.to_numeric(df_m["Qtd_Docs_Dia"], errors="coerce").fillna(0).astype(int)
+            # Como Entrada e Saída do mesmo dia carregam o Qtd_Docs_Dia consolidado do JSONB,
+            # pegamos o máximo por (SKU, Data_Norm) e somamos eventuais registros em memória
+            piv_docs = (
+                df_m.groupby(["SKU", "Data_Norm"], as_index=False)
+                .agg(docs_json=("Qtd_Docs_Dia", "max"), linhas_raw=("Qtd_Docs_Dia", lambda s: int((s == 0).sum())))
+            )
+            for row_d in piv_docs.itertuples(index=False):
+                total_d = int(row_d.docs_json) if int(row_d.docs_json) > 0 else int(row_d.linhas_raw)
+                docs_por_sku_dia[(row_d.SKU, row_d.Data_Norm)] = total_d
+        else:
+            piv_docs = df_m.groupby(["SKU", "Data_Norm"], as_index=False).size()
+            for row_d in piv_docs.itertuples(index=False):
+                docs_por_sku_dia[(row_d.SKU, row_d.Data_Norm)] = int(row_d.size)
 
     resumos_sku = []
     registros_kardex = []
@@ -107,6 +129,7 @@ def _reconstruir_kardex_diario(
             mov_dia = mov_agrupado.get((sku, d_str), {"Entrada": 0.0, "Saída": 0.0})
             entradas_dia = round(mov_dia["Entrada"], 4)
             saidas_dia = round(mov_dia["Saída"], 4)
+            qtd_docs_dia = int(docs_por_sku_dia.get((sku, d_str), 0))
 
             saldo_disponivel_dia = round(abertura + entradas_dia, 4)
             fechamento = round(saldo_disponivel_dia - saidas_dia, 4)
@@ -139,6 +162,7 @@ def _reconstruir_kardex_diario(
                     "Categoria": cat,
                     "Marca": marca,
                     "Data": d_str,
+                    "Aparicoes_XML": qtd_docs_dia,
                     "Saldo_Abertura": round(abertura, 2),
                     "Entradas": round(entradas_dia, 2),
                     "Saldo_Disponivel": round(saldo_disponivel_dia, 2),
@@ -514,7 +538,6 @@ def renderizar_aba_indicadores():
             if 1 <= dias_calc <= 365:
                 dias_padrao = dias_calc
 
-    # Identifica categorias únicas presentes nos dados
     if "Categoria" in df_consolidado.columns:
         categorias_unicas = sorted(
             df_consolidado["Categoria"].fillna("Geral").astype(str).str.strip().replace("", "Geral").unique().tolist()
@@ -886,15 +909,8 @@ def renderizar_aba_indicadores():
                 row_sku = df_ind[df_ind["SKU"] == sku_selecionado].iloc[0]
                 df_k_sku = df_kardex_completo[df_kardex_completo["SKU"] == sku_selecionado].copy()
 
-                df_k_sku["Aparicoes_XML"] = 0
-                if not df_movs.empty and "SKU" in df_movs.columns and "Data_Emissao" in df_movs.columns:
-                    df_mov_sku = df_movs[df_movs["SKU"].astype(str).str.strip() == str(sku_selecionado).strip()].copy()
-                    if not df_mov_sku.empty:
-                        df_mov_sku["_Data_Str"] = pd.to_datetime(df_mov_sku["Data_Emissao"], errors="coerce").dt.strftime("%Y-%m-%d")
-                        df_k_sku["_Data_Str"] = pd.to_datetime(df_k_sku["Data"], errors="coerce").dt.strftime("%Y-%m-%d")
-                        contagem_xml = df_mov_sku.groupby("_Data_Str").size().to_dict()
-                        df_k_sku["Aparicoes_XML"] = df_k_sku["_Data_Str"].map(contagem_xml).fillna(0).astype(int)
-                        df_k_sku.drop(columns=["_Data_Str"], inplace=True)
+                if "Aparicoes_XML" not in df_k_sku.columns:
+                    df_k_sku["Aparicoes_XML"] = 0
 
                 ka1, ka2, ka3, ka4, ka5 = st.columns(5)
                 ka1.metric("Dias com Estoque", f"{int(row_sku['Dias_Com_Estoque'])} / {int(row_sku['Dias_Janela_Kardex'])} d")

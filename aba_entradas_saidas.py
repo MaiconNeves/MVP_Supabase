@@ -3,7 +3,11 @@ import unicodedata
 import xml.etree.ElementTree as ET
 import pandas as pd
 import streamlit as st
-from db_supabase import salvar_produtos_upsert, salvar_movimentacoes_db
+from db_supabase import (
+    salvar_produtos_upsert,
+    salvar_movimentacoes_db,
+    listar_chaves_existentes_cliente,
+)
 
 
 def _strip_ns(tag: str) -> str:
@@ -235,6 +239,9 @@ def renderizar_aba_entradas_saidas():
     arquivos_xml = st.file_uploader("Selecione arquivos .XML", type=["xml"], accept_multiple_files=True, key="up_xml_es")
 
     if arquivos_xml and st.button("⚙️ Cruzar e Salvar no Supabase", type="primary", use_container_width=True):
+        cliente_id = st.session_state.get("cliente_id_ativo")
+        chaves_existentes = listar_chaves_existentes_cliente(cliente_id) if cliente_id else {}
+
         codigos_map = {}
         for sku_val in df_base["SKU"].astype(str):
             sku_limpo = sku_val.strip()
@@ -244,9 +251,17 @@ def renderizar_aba_entradas_saidas():
                 codigos_map[norm] = sku_limpo
 
         todas_movs = []
+        ignorados_dup = 0
         for arq in arquivos_xml:
             movs, _ = processar_arquivo_xml(arq, codigos_map, cnpj_loja)
-            todas_movs.extend(movs)
+            if movs:
+                chave_doc = movs[0]["Chave_NFe"]
+                tipo_doc = movs[0]["Tipo"]
+                if (chave_doc, tipo_doc) in chaves_existentes:
+                    ignorados_dup += 1
+                    continue
+                chaves_existentes[(chave_doc, tipo_doc)] = False
+                todas_movs.extend(movs)
 
         df_movs = pd.DataFrame(todas_movs)
         if not df_movs.empty:
@@ -259,12 +274,14 @@ def renderizar_aba_entradas_saidas():
             )
             df_movs["Quantidade"] = df_movs["Quantidade_Original_XML"] * df_movs["Fator_Aplicado"]
 
-            cliente_id = st.session_state.get("cliente_id_ativo")
             if cliente_id:
                 salvar_movimentacoes_db(cliente_id, df_movs)
                 salvar_produtos_upsert(cliente_id, df_base)
 
-            st.success(f"{len(df_movs)} movimentação(ões) salva(s) no Supabase!")
+            msg_extra = f" ({ignorados_dup} XML(s) duplicado(s) ignorado(s))" if ignorados_dup else ""
+            st.success(f"{len(df_movs)} movimentação(ões) consolidada(s) em JSONB no Supabase!{msg_extra}")
             st.dataframe(df_movs, use_container_width=True, hide_index=True)
+        elif ignorados_dup > 0:
+            st.warning(f"Todos os {ignorados_dup} XML(s) enviados já foram processados anteriormente.")
         else:
             st.warning("Nenhuma movimentação correspondente encontrada nos XMLs.")

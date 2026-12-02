@@ -521,29 +521,124 @@ def atualizar_fatores_conversao_db(cliente_id: str, mapa_fatores: dict[str, floa
 
 
 # ==============================================================================
-# FECHAMENTO E RESET DE CICLO
+# FECHAMENTO E RESET DE CICLO (COM TRAVA ATÔMICA E CHAVE ÚNICA)
 # ==============================================================================
 
 
-def registrar_fechamento_ciclo_db(cliente_id: str, df_ind: pd.DataFrame, resumo_kpi: dict):
+def contar_movimentacoes_abertas_db(cliente_id: str) -> int:
+    """
+    Retorna a quantidade de dias com movimentações diárias abertas no banco.
+    Útil para a interface verificar se existe algo pendente para encerrar.
+    """
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO public.fechamentos_ciclo (
-                cliente_id, dias_periodo, faturamento_total,
-                valor_estoque_total, qtd_ruptura, perda_ruptura_total
-            )
-            VALUES (%s::uuid, %s, %s, %s, %s, %s);
+            SELECT COUNT(*)::int AS total
+            FROM public.movimentacoes_diarias
+            WHERE cliente_id = %s::uuid
+              AND COALESCE(ciclo_fechado, FALSE) = FALSE;
             """,
-            (
-                cliente_id,
-                int(resumo_kpi.get("dias_periodo", 30)),
-                float(resumo_kpi.get("faturamento_total", 0.0)),
-                float(resumo_kpi.get("valor_estoque_total", 0.0)),
-                int(resumo_kpi.get("qtd_ruptura", 0)),
-                float(resumo_kpi.get("perda_ruptura_total", 0.0)),
-            ),
+            (cliente_id,),
         )
+        row = cur.fetchone()
+    return int(row["total"]) if row else 0
+
+
+def registrar_fechamento_ciclo_db(cliente_id: str, df_ind: pd.DataFrame, resumo_kpi: dict) -> bool:
+    """
+    Encerra o ciclo de forma atômica e idempotente:
+    1. Trava as linhas abertas em public.movimentacoes_diarias com FOR UPDATE.
+    2. Se não houver nenhuma movimentação diária aberta (ex: duplo clique ou concorrência),
+       aborta sem gravar duplicidade e retorna False.
+    3. Verifica também a chave_unica_ciclo caso a coluna exista em public.fechamentos_ciclo.
+    4. Grava o histórico, atualiza o saldo inicial dos produtos e limpa as movimentações abertas.
+    """
+    chave_unica = str(resumo_kpi.get("chave_unica_ciclo", "") or "").strip()
+
+    with get_conn() as conn, conn.cursor() as cur:
+        # 1. Bloqueia e verifica se ainda existem movimentações abertas para este cliente
+        cur.execute(
+            """
+            SELECT data_emissao
+            FROM public.movimentacoes_diarias
+            WHERE cliente_id = %s::uuid
+              AND COALESCE(ciclo_fechado, FALSE) = FALSE
+            FOR UPDATE;
+            """,
+            (cliente_id,),
+        )
+        movs_abertas = cur.fetchall()
+
+        if not movs_abertas:
+            # Já foi encerrado por outra requisição/clique anterior -> evita duplicidade!
+            conn.rollback()
+            return False
+
+        # 2. Verifica se a tabela fechamentos_ciclo possui a coluna chave_unica_ciclo
+        cur.execute(
+            """
+            SELECT 1
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND table_name = 'fechamentos_ciclo'
+              AND column_name = 'chave_unica_ciclo';
+            """
+        )
+        tem_coluna_chave = cur.fetchone() is not None
+
+        if tem_coluna_chave and chave_unica:
+            cur.execute(
+                """
+                SELECT 1
+                FROM public.fechamentos_ciclo
+                WHERE cliente_id = %s::uuid
+                  AND chave_unica_ciclo = %s
+                LIMIT 1;
+                """,
+                (cliente_id, chave_unica),
+            )
+            if cur.fetchone():
+                conn.rollback()
+                return False
+
+            cur.execute(
+                """
+                INSERT INTO public.fechamentos_ciclo (
+                    cliente_id, chave_unica_ciclo, dias_periodo, faturamento_total,
+                    valor_estoque_total, qtd_ruptura, perda_ruptura_total
+                )
+                VALUES (%s::uuid, %s, %s, %s, %s, %s, %s);
+                """,
+                (
+                    cliente_id,
+                    chave_unica,
+                    int(resumo_kpi.get("dias_periodo", 30)),
+                    float(resumo_kpi.get("faturamento_total", 0.0)),
+                    float(resumo_kpi.get("valor_estoque_total", 0.0)),
+                    int(resumo_kpi.get("qtd_ruptura", 0)),
+                    float(resumo_kpi.get("perda_ruptura_total", 0.0)),
+                ),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO public.fechamentos_ciclo (
+                    cliente_id, dias_periodo, faturamento_total,
+                    valor_estoque_total, qtd_ruptura, perda_ruptura_total
+                )
+                VALUES (%s::uuid, %s, %s, %s, %s, %s);
+                """,
+                (
+                    cliente_id,
+                    int(resumo_kpi.get("dias_periodo", 30)),
+                    float(resumo_kpi.get("faturamento_total", 0.0)),
+                    float(resumo_kpi.get("valor_estoque_total", 0.0)),
+                    int(resumo_kpi.get("qtd_ruptura", 0)),
+                    float(resumo_kpi.get("perda_ruptura_total", 0.0)),
+                ),
+            )
+
+        # 3. Atualiza os saldos de fechamento como novo saldo inicial do próximo ciclo
         for _, r in df_ind.iterrows():
             sku = str(r.get("SKU", "")).strip()
             if not sku or sku.lower() == "nan":
@@ -589,7 +684,7 @@ def registrar_fechamento_ciclo_db(cliente_id: str, df_ind: pd.DataFrame, resumo_
                 ),
             )
 
-        # Remove os documentos JSONB diários do ciclo encerrado para economizar espaço
+        # 4. Remove os documentos JSONB diários do ciclo encerrado para economizar espaço
         cur.execute(
             """
             DELETE FROM public.movimentacoes_diarias
@@ -598,7 +693,8 @@ def registrar_fechamento_ciclo_db(cliente_id: str, df_ind: pd.DataFrame, resumo_
             """,
             (cliente_id,),
         )
-        # Marca as chaves fiscais na stage como pertencentes a ciclo encerrado
+
+        # 5. Marca as chaves fiscais na stage como pertencentes a ciclo encerrado
         cur.execute(
             """
             UPDATE public.xmls_processados
@@ -608,11 +704,13 @@ def registrar_fechamento_ciclo_db(cliente_id: str, df_ind: pd.DataFrame, resumo_
             """,
             (cliente_id,),
         )
+
         conn.commit()
+        return True
 
 
-def encerrar_ciclo_e_resetar_movimentacoes_db(cliente_id: str, df_ind: pd.DataFrame, resumo_kpi: dict):
-    registrar_fechamento_ciclo_db(cliente_id, df_ind, resumo_kpi)
+def encerrar_ciclo_e_resetar_movimentacoes_db(cliente_id: str, df_ind: pd.DataFrame, resumo_kpi: dict) -> bool:
+    return registrar_fechamento_ciclo_db(cliente_id, df_ind, resumo_kpi)
 
 
 def arquivar_movimentacoes_abertas(cliente_id: str):

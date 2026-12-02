@@ -3,7 +3,9 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 
+from aba_indicadores import calcular_indicadores_estoque
 from db_supabase import (
+    carregar_movimentacoes_cliente,
     carregar_produtos_cliente,
     encerrar_ciclo_e_resetar_movimentacoes_db,
     listar_clientes,
@@ -19,9 +21,7 @@ def _formatar_moeda(valor: float) -> str:
 
 
 def _resolver_cliente_ativo(loja_nome_param: str = "") -> tuple[str | None, str, dict | None]:
-    """
-    Resolve o cliente ativo a partir do session_state ou pelo nome da loja.
-    """
+    """Resolve o cliente ativo a partir do session_state ou pelo nome da loja."""
     cliente_id = st.session_state.get("cliente_id_ativo")
     try:
         clientes = listar_clientes() or []
@@ -47,6 +47,45 @@ def _resolver_cliente_ativo(loja_nome_param: str = "") -> tuple[str | None, str,
             return str(c["id"]), str(c.get("nome_loja") or loja_nome_param or "Loja Ativa"), c
 
     return None, loja_nome_param or "", None
+
+
+def _garantir_indicadores_atualizados(cliente_id: str) -> pd.DataFrame:
+    """Garante que os indicadores estejam calculados mesmo que o usuário não tenha clicado na Aba 4."""
+    df_ind = st.session_state.get("df_indicadores_calculados", pd.DataFrame())
+    if isinstance(df_ind, pd.DataFrame) and not df_ind.empty:
+        return df_ind
+
+    df_prod = st.session_state.get("df_xml_consolidado", pd.DataFrame())
+    df_movs = st.session_state.get("df_movs_detalhadas", pd.DataFrame())
+
+    if df_prod is None or df_prod.empty:
+        df_prod = carregar_produtos_cliente(cliente_id)
+        if not df_prod.empty:
+            st.session_state["df_xml_consolidado"] = df_prod
+
+    if df_movs is None or df_movs.empty:
+        df_movs = carregar_movimentacoes_cliente(cliente_id)
+        if not df_movs.empty:
+            st.session_state["df_movs_detalhadas"] = df_movs
+
+    if df_prod is None or df_prod.empty:
+        return pd.DataFrame()
+
+    dias_padrao = 30
+    if df_movs is not None and not df_movs.empty and "Data_Emissao" in df_movs.columns:
+        datas_validas = pd.to_datetime(df_movs["Data_Emissao"], errors="coerce").dropna()
+        if not datas_validas.empty:
+            dias_calc = int((datas_validas.max() - datas_validas.min()).days) + 1
+            if 1 <= dias_calc <= 365:
+                dias_padrao = dias_calc
+
+    df_ind_calc, _ = calcular_indicadores_estoque(
+        df_consolidado=df_prod,
+        df_movs=df_movs,
+        dias_periodo=dias_padrao,
+    )
+    st.session_state["df_indicadores_calculados"] = df_ind_calc.copy()
+    return df_ind_calc
 
 
 def renderizar_aba_fechamento(loja_nome: str = ""):
@@ -76,85 +115,42 @@ def renderizar_aba_fechamento(loja_nome: str = ""):
             st.warning("⚠️ Nenhuma loja cadastrada ou selecionada. Cadastre uma loja na barra lateral para continuar.")
             return
 
-    # Busca nas chaves reais gravadas pelo MVP_Varejo.py e aba_indicadores.py
-    df_prod = st.session_state.get("df_xml_consolidado", pd.DataFrame())
-    df_ind = st.session_state.get("df_indicadores_calculados", pd.DataFrame())
-
-    # Fallback: se a sessão ainda não carregou, busca direto do Supabase
-    if (df_prod is None or df_prod.empty) and (df_ind is None or df_ind.empty):
-        df_prod = carregar_produtos_cliente(cliente_id)
-        if not df_prod.empty:
-            st.session_state["df_xml_consolidado"] = df_prod
-
     st.caption(f"Unidade selecionada: **{nome_exibicao}** | ID: `{cliente_id}`")
 
-    if (df_prod is None or df_prod.empty) and (df_ind is None or df_ind.empty):
+    base_df = _garantir_indicadores_atualizados(cliente_id)
+
+    if base_df is None or base_df.empty:
         st.info("ℹ️ Nenhum produto cadastrado para esta unidade. Cadastre ou importe o estoque inicial na Etapa 1.")
         return
 
-    tem_indicadores = isinstance(df_ind, pd.DataFrame) and not df_ind.empty
-    base_df = df_ind if tem_indicadores else df_prod
-
-    if not tem_indicadores:
-        st.warning(
-            "💡 Dica: Abra a aba **4. Indicadores e Kardex** antes de gerar o resumo para calcular "
-            "automaticamente as rupturas, vendas perdidas e sugestões de compra."
-        )
-
     # Consolida métricas usando as colunas exatas do sistema
     total_skus = len(base_df)
-    qtd_ruptura = 0
-    qtd_alerta = 0
-    valor_compra_sugerida = 0.0
-    faturamento_total = 0.0
-    valor_estoque_total = 0.0
-    perda_ruptura_total = 0.0
-    dias_periodo = 30
-    itens_criticos = []
+    saldos = pd.to_numeric(base_df.get("Saldo_Calculado", 0), errors="coerce").fillna(0.0)
+    qtd_ruptura = int((saldos <= 0).sum())
 
-    if "Saldo_Calculado" in base_df.columns:
-        saldos = pd.to_numeric(base_df["Saldo_Calculado"], errors="coerce").fillna(0.0)
-        qtd_ruptura = int((saldos <= 0).sum())
+    s_str = base_df.get("Status_Estoque", pd.Series("", index=base_df.index)).astype(str)
+    qtd_alerta = int(s_str.str.contains("Atenção|Baixo", case=False, na=False).sum())
 
-    if "Status_Estoque" in base_df.columns:
-        s_str = base_df["Status_Estoque"].astype(str)
-        qtd_alerta = int(s_str.str.contains("Atenção|Baixo", case=False, na=False).sum())
-
-    if "Investimento_Compra_RS" in base_df.columns:
-        valor_compra_sugerida = float(pd.to_numeric(base_df["Investimento_Compra_RS"], errors="coerce").fillna(0.0).sum())
-    elif "Sugestao_Compra" in base_df.columns and "Custo_Unitario" in base_df.columns:
-        sug_num = pd.to_numeric(base_df["Sugestao_Compra"], errors="coerce").fillna(0.0)
-        custo_num = pd.to_numeric(base_df["Custo_Unitario"], errors="coerce").fillna(0.0)
-        valor_compra_sugerida = float((sug_num * custo_num).sum())
-
-    if "Valor_Saidas" in base_df.columns:
-        faturamento_total = float(pd.to_numeric(base_df["Valor_Saidas"], errors="coerce").fillna(0.0).sum())
-    if "Valor_Estoque_Atual" in base_df.columns:
-        valor_estoque_total = float(pd.to_numeric(base_df["Valor_Estoque_Atual"], errors="coerce").fillna(0.0).sum())
-    if "Perda_Financeira_Hist" in base_df.columns:
-        perda_ruptura_total = float(pd.to_numeric(base_df["Perda_Financeira_Hist"], errors="coerce").fillna(0.0).sum())
-    if "Dias_Janela_Kardex" in base_df.columns and not base_df["Dias_Janela_Kardex"].dropna().empty:
-        dias_periodo = int(base_df["Dias_Janela_Kardex"].max())
-
-    # Lista dos principais itens críticos / prioridades de reposição
-    col_desc = next((c for c in ["Descrição", "Descricao", "Produto"] if c in base_df.columns), None)
-    if col_desc:
-        df_crit = base_df.copy()
-        if "Status_Estoque" in df_crit.columns:
-            mask = df_crit["Status_Estoque"].astype(str).str.contains("Ruptura|Atenção|Baixo", case=False, na=False)
-            df_crit = df_crit[mask]
-        elif "Saldo_Calculado" in df_crit.columns:
-            df_crit = df_crit[pd.to_numeric(df_crit["Saldo_Calculado"], errors="coerce").fillna(0.0) <= 0]
-
-        for _, row in df_crit.head(10).iterrows():
-            desc = str(row.get(col_desc, "")).strip()
-            est_val = float(pd.to_numeric(row.get("Saldo_Calculado", 0), errors="coerce") or 0)
-            sug_val = float(pd.to_numeric(row.get("Sugestao_Compra", 0), errors="coerce") or 0)
-            linha = f"• {desc} (Est: {est_val:g}"
-            if sug_val > 0:
-                linha += f" | Comprar: {int(sug_val)}"
-            linha += ")"
-            itens_criticos.append(linha)
+    valor_compra_sugerida = float(
+        pd.to_numeric(base_df.get("Investimento_Compra_RS", 0), errors="coerce").fillna(0.0).sum()
+    )
+    total_un_comprar = int(
+        pd.to_numeric(base_df.get("Sugestao_Compra", 0), errors="coerce").fillna(0.0).sum()
+    )
+    faturamento_total = float(
+        pd.to_numeric(base_df.get("Valor_Saidas", 0), errors="coerce").fillna(0.0).sum()
+    )
+    valor_estoque_total = float(
+        pd.to_numeric(base_df.get("Valor_Estoque_Atual", 0), errors="coerce").fillna(0.0).sum()
+    )
+    perda_ruptura_total = float(
+        pd.to_numeric(base_df.get("Perda_Financeira_Hist", 0), errors="coerce").fillna(0.0).sum()
+    )
+    dias_periodo = (
+        int(base_df["Dias_Janela_Kardex"].max())
+        if "Dias_Janela_Kardex" in base_df.columns and not base_df["Dias_Janela_Kardex"].dropna().empty
+        else 30
+    )
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("SKUs Analisados", f"{total_skus}")
@@ -164,28 +160,81 @@ def renderizar_aba_fechamento(loja_nome: str = ""):
 
     st.divider()
 
-    # Monta texto padrão para WhatsApp
+    # Controles de detalhamento da mensagem do WhatsApp
+    col_opt1, col_opt2 = st.columns([1.2, 2])
+    limite_itens = col_opt1.slider("Qtd. máxima de itens na mensagem:", min_value=5, max_value=50, value=15, step=5)
+    incluir_todos_repor = col_opt2.checkbox(
+        "Incluir todos os itens com Sugestão de Compra > 0 (ordenados por Curva ABC e perda)",
+        value=True,
+    )
+
+    # Monta lista detalhada com quantidades e valores
+    itens_criticos = []
+    col_desc = next((c for c in ["Descrição", "Descricao", "Produto"] if c in base_df.columns), None)
+    if col_desc:
+        df_crit = base_df.copy()
+        df_crit["_saldo"] = pd.to_numeric(df_crit.get("Saldo_Calculado", 0), errors="coerce").fillna(0.0)
+        df_crit["_sug"] = pd.to_numeric(df_crit.get("Sugestao_Compra", 0), errors="coerce").fillna(0.0)
+        df_crit["_dmd"] = pd.to_numeric(df_crit.get("DMD", 0), errors="coerce").fillna(0.0)
+        df_crit["_perda"] = pd.to_numeric(df_crit.get("Perda_Financeira_Hist", 0), errors="coerce").fillna(0.0)
+        df_crit["_inv"] = pd.to_numeric(df_crit.get("Investimento_Compra_RS", 0), errors="coerce").fillna(0.0)
+
+        if incluir_todos_repor:
+            mask = (
+                (df_crit["_sug"] > 0)
+                | (df_crit["_saldo"] <= 0)
+                | df_crit.get("Status_Estoque", pd.Series("", index=df_crit.index)).astype(str).str.contains("Ruptura|Atenção|Baixo", case=False, na=False)
+            )
+        else:
+            mask = (df_crit["_saldo"] <= 0) | df_crit.get("Status_Estoque", pd.Series("", index=df_crit.index)).astype(str).str.contains("Ruptura|Atenção|Baixo", case=False, na=False)
+
+        df_crit = df_crit[mask].sort_values(
+            by=["Curva_ABC", "_perda", "_sug"] if "Curva_ABC" in df_crit.columns else ["_perda", "_sug"],
+            ascending=[True, False, False] if "Curva_ABC" in df_crit.columns else [False, False],
+        )
+
+        for _, row in df_crit.head(limite_itens).iterrows():
+            desc = str(row.get(col_desc, "")).strip()
+            curva = str(row.get("Curva_ABC", "")).strip()
+            est_val = float(row["_saldo"])
+            sug_val = int(round(float(row["_sug"])))
+            dmd_val = float(row["_dmd"])
+            inv_val = float(row["_inv"])
+
+            tag_status = "🚨" if est_val <= 0 else "⚠️"
+            tag_curva = f"[{curva}] " if curva else ""
+            detalhe_qtd = f"Est: {est_val:g} un. | Venda/dia: {dmd_val:.1f}"
+            if sug_val > 0:
+                detalhe_qtd += f" | *Comprar: {sug_val} un.*"
+                if inv_val > 0:
+                    detalhe_qtd += f" ({_formatar_moeda(inv_val)})"
+
+            itens_criticos.append(f"{tag_status} {tag_curva}*{desc}*\n   ↳ {detalhe_qtd}")
+
     data_hoje = datetime.now().strftime("%d/%m/%Y")
-    bloco_itens = "\n".join(itens_criticos) if itens_criticos else "• Nenhum item crítico identificado neste ciclo."
+    bloco_itens = "\n".join(itens_criticos) if itens_criticos else "• Nenhum item crítico ou sugestão de compra neste ciclo."
 
     texto_padrao = (
-        f"📊 *RESUMO DE ESTOQUE & REPOSIÇÃO — {nome_exibicao.upper()}*\n"
-        f"📅 Data: {data_hoje}\n\n"
-        f"✅ *SKUs Analisados:* {total_skus}\n"
-        f"🚨 *Itens em Ruptura:* {qtd_ruptura}\n"
-        f"⚠️ *Itens em Atenção:* {qtd_alerta}\n"
-        f"💰 *Sugestão de Compra:* {_formatar_moeda(valor_compra_sugerida)}\n\n"
-        f"*Principais Prioridades de Reposição:*\n"
+        f"📊 *FECHAMENTO & REPOSIÇÃO — {nome_exibicao.upper()}*\n"
+        f"📅 Data: {data_hoje} (Janela: {dias_periodo} dias)\n\n"
+        f"💵 *Faturamento no Período:* {_formatar_moeda(faturamento_total)}\n"
+        f"📦 *Capital em Estoque:* {_formatar_moeda(valor_estoque_total)}\n"
+        f"📉 *Venda Perdida (Ruptura):* {_formatar_moeda(perda_ruptura_total)}\n\n"
+        f"📋 *Resumo Operacional ({total_skus} SKUs):*\n"
+        f"🚨 Zerados hoje: *{qtd_ruptura}* itens\n"
+        f"⚠️ Estoque baixo: *{qtd_alerta}* itens\n"
+        f"🛒 *Pedido Sugerido:* *{total_un_comprar} un.* ({_formatar_moeda(valor_compra_sugerida)})\n\n"
+        f"*Detalhes e Quantidades para Reposição:*\n"
         f"{bloco_itens}\n\n"
-        f"_Gerado automaticamente pelo Sistema de Gestão de Estoque._"
+        f"_Gerado automaticamente pelo Copiloto Varejo Inteligente._"
     )
 
     st.markdown("### 💬 Mensagem Executiva para WhatsApp")
     msg_editada = st.text_area(
         "Revise ou edite o texto antes de enviar:",
         value=texto_padrao,
-        height=260,
-        key=f"msg_wpp_{cliente_id}",
+        height=340,
+        key=f"msg_wpp_{cliente_id}_{len(itens_criticos)}_{limite_itens}_{incluir_todos_repor}",
     )
 
     telefone_wpp = ""
@@ -233,7 +282,6 @@ def renderizar_aba_fechamento(loja_nome: str = ""):
                     resumo_kpi=resumo_kpi,
                 )
 
-                # Recarrega os saldos virados do Supabase na sessão atual
                 df_prod_novo = carregar_produtos_cliente(cliente_id)
                 st.session_state["df_xml_consolidado"] = df_prod_novo
                 st.session_state["df_movs_detalhadas"] = pd.DataFrame()

@@ -314,40 +314,23 @@ def renderizar_aba_fechamento(loja_nome: str = ""):
                 if inv_val > 0:
                     detalhe_qtd += f" ({_formatar_moeda(inv_val)})"
 
-            itens_criticos.append(f"{tag_status} {tag_curva}*{desc}*
-   ↳ {detalhe_qtd}")
+            itens_criticos.append(f"{tag_status} {tag_curva}*{desc}*\n   ↳ {detalhe_qtd}")
 
     data_hoje = datetime.now().strftime("%d/%m/%Y")
-    bloco_itens = "
-".join(itens_criticos) if itens_criticos else "• Nenhum item crítico ou sugestão de compra neste ciclo."
+    bloco_itens = "\n".join(itens_criticos) if itens_criticos else "• Nenhum item crítico ou sugestão de compra neste ciclo."
 
     texto_padrao = (
-        f"📊 *FECHAMENTO & REPOSIÇÃO — {nome_exibicao.upper()}*
-"
-        f"📅 Data: {data_hoje} (Janela: {dias_periodo} dias)
-
-"
-        f"💵 *Faturamento no Período:* {_formatar_moeda(faturamento_total)}
-"
-        f"📦 *Capital em Estoque:* {_formatar_moeda(valor_estoque_total)}
-"
-        f"📉 *Venda Perdida (Ruptura):* {_formatar_moeda(perda_ruptura_total)}
-
-"
-        f"📋 *Resumo Operacional ({total_skus} SKUs):*
-"
-        f"🚨 Zerados hoje: *{qtd_ruptura}* itens
-"
-        f"⚠️ Estoque baixo: *{qtd_alerta}* itens
-"
-        f"🛒 *Pedido Sugerido:* *{total_un_comprar} un.* ({_formatar_moeda(valor_compra_sugerida)})
-
-"
-        f"*Detalhes e Quantidades para Reposição:*
-"
-        f"{bloco_itens}
-
-"
+        f"📊 *FECHAMENTO & REPOSIÇÃO — {nome_exibicao.upper()}*\n"
+        f"📅 Data: {data_hoje} (Janela: {dias_periodo} dias)\n\n"
+        f"💵 *Faturamento no Período:* {_formatar_moeda(faturamento_total)}\n"
+        f"📦 *Capital em Estoque:* {_formatar_moeda(valor_estoque_total)}\n"
+        f"📉 *Venda Perdida (Ruptura):* {_formatar_moeda(perda_ruptura_total)}\n\n"
+        f"📋 *Resumo Operacional ({total_skus} SKUs):*\n"
+        f"🚨 Zerados hoje: *{qtd_ruptura}* itens\n"
+        f"⚠️ Estoque baixo: *{qtd_alerta}* itens\n"
+        f"🛒 *Pedido Sugerido:* *{total_un_comprar} un.* ({_formatar_moeda(valor_compra_sugerida)})\n\n"
+        f"*Detalhes e Quantidades para Reposição:*\n"
+        f"{bloco_itens}\n\n"
         f"_Gerado automaticamente pelo Copiloto Varejo Inteligente._"
     )
 

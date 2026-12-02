@@ -50,6 +50,7 @@ def _inicializar_estado():
         "df_movs_detalhadas": pd.DataFrame(),
         "chaves_xml_lidas": set(),
         "xml_uploader_iteracao": 0,
+        "ciclo_encerrado_flag": False,
     }
     for chave, valor in defaults.items():
         if chave not in st.session_state:
@@ -942,6 +943,20 @@ def main():
             st.session_state["cliente_id_ativo"] = cliente_id
             _carregar_dados_cliente_na_sessao(cliente_id)
             st.rerun()
+
+        # Sincroniza automaticamente a sessão caso a Aba 6 tenha encerrado o ciclo
+        if st.session_state.get("ciclo_encerrado_flag"):
+            st.session_state["ciclo_encerrado_flag"] = False
+            _carregar_dados_cliente_na_sessao(cliente_id)
+            st.rerun()
+
+        # Indicador visual do status do ciclo atual na barra lateral
+        df_movs_ativo = st.session_state.get("df_movs_detalhadas", pd.DataFrame())
+        if df_movs_ativo is not None and not df_movs_ativo.empty:
+            qtd_notas_abertas = len(st.session_state.get("chaves_xml_lidas", set()))
+            st.success(f"🟢 Ciclo Aberto: {qtd_notas_abertas} nota(s) / {len(df_movs_ativo)} mov(s)")
+        else:
+            st.info("🔒 Ciclo Fechado / Aguardando novos XMLs")
 
         st.divider()
         st.info(

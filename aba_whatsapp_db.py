@@ -1,3 +1,4 @@
+import hashlib
 import urllib.parse
 from datetime import datetime
 import pandas as pd
@@ -7,7 +8,9 @@ from aba_indicadores import calcular_indicadores_estoque
 from db_supabase import (
     carregar_movimentacoes_cliente,
     carregar_produtos_cliente,
+    contar_movimentacoes_abertas_db,
     encerrar_ciclo_e_resetar_movimentacoes_db,
+    get_conn,
     listar_clientes,
 )
 
@@ -86,6 +89,108 @@ def _garantir_indicadores_atualizados(cliente_id: str) -> pd.DataFrame:
     )
     st.session_state["df_indicadores_calculados"] = df_ind_calc.copy()
     return df_ind_calc
+
+
+def _gerar_chave_unica_ciclo(cliente_id: str, df_movs: pd.DataFrame, base_df: pd.DataFrame) -> str:
+    """Gera uma chave determinística e única para o lote de movimentações abertas do ciclo."""
+    dt_min = "SEM_DATA"
+    dt_max = "SEM_DATA"
+    qtd_movs = 0
+    assinatura_raw = f"{cliente_id}|"
+
+    if isinstance(df_movs, pd.DataFrame) and not df_movs.empty:
+        qtd_movs = len(df_movs)
+        if "Data_Emissao" in df_movs.columns:
+            datas = pd.to_datetime(df_movs["Data_Emissao"], errors="coerce").dropna()
+            if not datas.empty:
+                dt_min = datas.min().strftime("%Y%m%d")
+                dt_max = datas.max().strftime("%Y%m%d")
+
+        cols_hash = [c for c in ["SKU", "Data_Emissao", "Tipo", "Quantidade", "Numero_NF"] if c in df_movs.columns]
+        if cols_hash:
+            amostra = df_movs[cols_hash].astype(str).sort_values(by=cols_hash).to_csv(index=False)
+            assinatura_raw += amostra
+    else:
+        qtd_movs = len(base_df) if isinstance(base_df, pd.DataFrame) else 0
+        assinatura_raw += f"VAZIO_{qtd_movs}"
+
+    digest = hashlib.sha256(assinatura_raw.encode("utf-8")).hexdigest()[:10].upper()
+    return f"CICLO_{cliente_id}_{dt_min}_{dt_max}_{qtd_movs}_{digest}"
+
+
+def _carregar_historico_ciclos_supabase(cliente_id: str) -> pd.DataFrame:
+    """Busca o histórico de ciclos encerrados do cliente diretamente no Supabase."""
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'fechamentos_ciclo'
+                """
+            )
+            cols_existentes = {r[0] for r in cur.fetchall()}
+            if not cols_existentes:
+                return pd.DataFrame()
+
+            col_data = "created_at" if "created_at" in cols_existentes else (
+                "data_fechamento" if "data_fechamento" in cols_existentes else None
+            )
+            sel_cols = ["id"]
+            if col_data:
+                sel_cols.append(col_data)
+            if "chave_unica_ciclo" in cols_existentes:
+                sel_cols.append("chave_unica_ciclo")
+            if "resumo_kpi" in cols_existentes:
+                sel_cols.append("resumo_kpi")
+
+            order_clause = f"{col_data} DESC" if col_data else "id DESC"
+            query = f"""
+                SELECT {", ".join(sel_cols)}
+                FROM public.fechamentos_ciclo
+                WHERE cliente_id = %s
+                ORDER BY {order_clause}
+                LIMIT 30
+            """
+            cur.execute(query, (str(cliente_id),))
+            rows = cur.fetchall()
+
+        if not rows:
+            return pd.DataFrame()
+
+        registros = []
+        for r in rows:
+            item = dict(zip(sel_cols, r))
+            kpi = item.get("resumo_kpi") or {}
+            if isinstance(kpi, str):
+                import json
+                try:
+                    kpi = json.loads(kpi)
+                except Exception:
+                    kpi = {}
+
+            dt_val = item.get(col_data) if col_data else None
+            if hasattr(dt_val, "strftime"):
+                dt_fmt = dt_val.strftime("%d/%m/%Y %H:%M")
+            else:
+                dt_fmt = str(dt_val or "-")
+
+            chave_exib = item.get("chave_unica_ciclo") or kpi.get("chave_unica_ciclo") or "-"
+            registros.append({
+                "ID": item.get("id"),
+                "Data Encerramento": dt_fmt,
+                "Chave Única do Ciclo": chave_exib,
+                "Dias": kpi.get("dias_periodo", "-"),
+                "Faturamento": _formatar_moeda(kpi.get("faturamento_total", 0)),
+                "Rupturas": kpi.get("qtd_ruptura", 0),
+                "Perda Ruptura": _formatar_moeda(kpi.get("perda_ruptura_total", 0)),
+            })
+
+        return pd.DataFrame(registros)
+    except Exception:
+        return pd.DataFrame()
 
 
 def renderizar_aba_fechamento(loja_nome: str = ""):
@@ -209,23 +314,40 @@ def renderizar_aba_fechamento(loja_nome: str = ""):
                 if inv_val > 0:
                     detalhe_qtd += f" ({_formatar_moeda(inv_val)})"
 
-            itens_criticos.append(f"{tag_status} {tag_curva}*{desc}*\n   ↳ {detalhe_qtd}")
+            itens_criticos.append(f"{tag_status} {tag_curva}*{desc}*
+   ↳ {detalhe_qtd}")
 
     data_hoje = datetime.now().strftime("%d/%m/%Y")
-    bloco_itens = "\n".join(itens_criticos) if itens_criticos else "• Nenhum item crítico ou sugestão de compra neste ciclo."
+    bloco_itens = "
+".join(itens_criticos) if itens_criticos else "• Nenhum item crítico ou sugestão de compra neste ciclo."
 
     texto_padrao = (
-        f"📊 *FECHAMENTO & REPOSIÇÃO — {nome_exibicao.upper()}*\n"
-        f"📅 Data: {data_hoje} (Janela: {dias_periodo} dias)\n\n"
-        f"💵 *Faturamento no Período:* {_formatar_moeda(faturamento_total)}\n"
-        f"📦 *Capital em Estoque:* {_formatar_moeda(valor_estoque_total)}\n"
-        f"📉 *Venda Perdida (Ruptura):* {_formatar_moeda(perda_ruptura_total)}\n\n"
-        f"📋 *Resumo Operacional ({total_skus} SKUs):*\n"
-        f"🚨 Zerados hoje: *{qtd_ruptura}* itens\n"
-        f"⚠️ Estoque baixo: *{qtd_alerta}* itens\n"
-        f"🛒 *Pedido Sugerido:* *{total_un_comprar} un.* ({_formatar_moeda(valor_compra_sugerida)})\n\n"
-        f"*Detalhes e Quantidades para Reposição:*\n"
-        f"{bloco_itens}\n\n"
+        f"📊 *FECHAMENTO & REPOSIÇÃO — {nome_exibicao.upper()}*
+"
+        f"📅 Data: {data_hoje} (Janela: {dias_periodo} dias)
+
+"
+        f"💵 *Faturamento no Período:* {_formatar_moeda(faturamento_total)}
+"
+        f"📦 *Capital em Estoque:* {_formatar_moeda(valor_estoque_total)}
+"
+        f"📉 *Venda Perdida (Ruptura):* {_formatar_moeda(perda_ruptura_total)}
+
+"
+        f"📋 *Resumo Operacional ({total_skus} SKUs):*
+"
+        f"🚨 Zerados hoje: *{qtd_ruptura}* itens
+"
+        f"⚠️ Estoque baixo: *{qtd_alerta}* itens
+"
+        f"🛒 *Pedido Sugerido:* *{total_un_comprar} un.* ({_formatar_moeda(valor_compra_sugerida)})
+
+"
+        f"*Detalhes e Quantidades para Reposição:*
+"
+        f"{bloco_itens}
+
+"
         f"_Gerado automaticamente pelo Copiloto Varejo Inteligente._"
     )
 
@@ -253,22 +375,65 @@ def renderizar_aba_fechamento(loja_nome: str = ""):
 
     st.divider()
 
-    # Encerramento de Ciclo e Limpeza do JSONB no Supabase
+    # Encerramento de Ciclo e Limpeza do JSONB no Supabase com Chave Única e Trava de Duplicidade
     st.markdown("### 🔒 Encerramento de Ciclo (Virada de Saldo & Limpeza JSONB)")
     st.info(
         "Ao encerrar o ciclo, os saldos finais e acumulados de vendas/dias disponíveis são gravados na tabela "
-        "**produtos** e os registros diários em **JSONB** (`movimentacoes_diarias`) deste ciclo são removidos do banco para manter o sistema leve."
+        "**produtos** e os registros diários em **JSONB** (`movimentacoes_diarias`) deste ciclo são marcados como fechados e limpos do banco."
     )
+
+    df_movs_sessao = st.session_state.get("df_movs_detalhadas", pd.DataFrame())
+    chave_unica_ciclo = _gerar_chave_unica_ciclo(cliente_id, df_movs_sessao, base_df)
+
+    # Verifica diretamente no banco quantas movimentações diárias estão abertas (ciclo_fechado = FALSE)
+    try:
+        dias_abertos_db = int(contar_movimentacoes_abertas_db(cliente_id))
+    except Exception:
+        dias_abertos_db = len(df_movs_sessao) if isinstance(df_movs_sessao, pd.DataFrame) else 0
+
+    if "ciclos_encerrados_sessao" not in st.session_state:
+        st.session_state["ciclos_encerrados_sessao"] = set()
+    if "ciclo_em_processamento" not in st.session_state:
+        st.session_state["ciclo_em_processamento"] = False
+
+    ja_encerrado_sessao = chave_unica_ciclo in st.session_state["ciclos_encerrados_sessao"]
+    sem_movimentacao_aberta = dias_abertos_db <= 0
+    bloqueado_encerramento = (
+        ja_encerrado_sessao
+        or sem_movimentacao_aberta
+        or st.session_state["ciclo_em_processamento"]
+    )
+
+    st.caption(f"Chave Única do Ciclo Atual: `{chave_unica_ciclo}` | Dias abertos no banco: **{dias_abertos_db}**")
+
+    if bloqueado_encerramento:
+        st.warning("🔒 **Ciclo já encerrado ou sem movimentações diárias pendentes.** Importe novos XMLs de entrada/saída para habilitar um novo fechamento.")
 
     confirmar = st.checkbox(
         f"Confirmo que desejo encerrar o ciclo atual da unidade **{nome_exibicao}** e limpar as movimentações diárias consolidadas.",
-        key=f"chk_encerrar_{cliente_id}",
+        key=f"chk_encerrar_{cliente_id}_{chave_unica_ciclo}",
+        disabled=bloqueado_encerramento,
     )
 
-    if st.button("🔒 Encerrar Ciclo na Nuvem", type="secondary", disabled=not confirmar, key=f"btn_encerrar_{cliente_id}"):
+    label_botao = (
+        "🔒 Ciclo Encerrado (Sem Movimentação Pendente)"
+        if bloqueado_encerramento
+        else "🔒 Encerrar Ciclo na Nuvem"
+    )
+
+    if st.button(
+        label_botao,
+        type="secondary",
+        disabled=(not confirmar) or bloqueado_encerramento,
+        key=f"btn_encerrar_{cliente_id}_{chave_unica_ciclo}",
+    ):
+        st.session_state["ciclo_em_processamento"] = True
+        st.session_state["ciclos_encerrados_sessao"].add(chave_unica_ciclo)
+
         with st.spinner("Gravando saldos finais e limpando movimentações diárias no Supabase..."):
             try:
                 resumo_kpi = {
+                    "chave_unica_ciclo": chave_unica_ciclo,
                     "dias_periodo": dias_periodo,
                     "faturamento_total": faturamento_total,
                     "valor_estoque_total": valor_estoque_total,
@@ -276,10 +441,11 @@ def renderizar_aba_fechamento(loja_nome: str = ""):
                     "perda_ruptura_total": perda_ruptura_total,
                 }
 
-                encerrar_ciclo_e_resetar_movimentacoes_db(
+                gravou_novo = encerrar_ciclo_e_resetar_movimentacoes_db(
                     cliente_id=cliente_id,
                     df_ind=base_df,
                     resumo_kpi=resumo_kpi,
+                    chave_unica_ciclo=chave_unica_ciclo,
                 )
 
                 df_prod_novo = carregar_produtos_cliente(cliente_id)
@@ -288,7 +454,26 @@ def renderizar_aba_fechamento(loja_nome: str = ""):
                 if "df_indicadores_calculados" in st.session_state:
                     del st.session_state["df_indicadores_calculados"]
 
-                st.success("✅ Ciclo encerrado com sucesso! Os saldos viraram para o próximo ciclo e os registros diários em JSONB foram limpos.")
+                # Sinaliza para o MVP_Varejo_revisado.py recarregar a sessão nas demais abas sem precisar de F5
+                st.session_state["ciclo_encerrado_flag"] = True
+                st.session_state["ciclo_em_processamento"] = False
+
+                if gravou_novo:
+                    st.success("✅ Ciclo encerrado com sucesso! Os saldos viraram para o próximo ciclo e os registros diários em JSONB foram limpos.")
+                else:
+                    st.info("ℹ️ Este ciclo já havia sido encerrado anteriormente no banco (duplicidade evitada).")
                 st.rerun()
             except Exception as e:
+                st.session_state["ciclo_em_processamento"] = False
+                st.session_state["ciclos_encerrados_sessao"].discard(chave_unica_ciclo)
                 st.error(f"❌ Erro ao encerrar ciclo: {e}")
+
+    st.divider()
+
+    # Histórico de Ciclos Encerrados (Supabase)
+    st.markdown("### 📜 Histórico de Ciclos Encerrados")
+    df_hist_ciclos = _carregar_historico_ciclos_supabase(cliente_id)
+    if df_hist_ciclos.empty:
+        st.caption("Nenhum fechamento de ciclo registrado no histórico desta unidade até o momento.")
+    else:
+        st.dataframe(df_hist_ciclos, use_container_width=True, hide_index=True)

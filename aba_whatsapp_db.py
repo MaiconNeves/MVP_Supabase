@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import urllib.parse
 from datetime import datetime
 import pandas as pd
@@ -8,11 +9,39 @@ from aba_indicadores import calcular_indicadores_estoque
 from db_supabase import (
     carregar_movimentacoes_cliente,
     carregar_produtos_cliente,
-    contar_movimentacoes_abertas_db,
     encerrar_ciclo_e_resetar_movimentacoes_db,
     get_conn,
     listar_clientes,
 )
+
+try:
+    from db_supabase import contar_movimentacoes_abertas_db
+except ImportError:
+    contar_movimentacoes_abertas_db = None
+
+
+def _contar_dias_abertos_seguro(cliente_id: str) -> int | None:
+    if callable(contar_movimentacoes_abertas_db):
+        try:
+            return int(contar_movimentacoes_abertas_db(cliente_id))
+        except Exception:
+            pass
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(DISTINCT data_movimento)
+                FROM public.movimentacoes_diarias
+                WHERE cliente_id::text = %s
+                  AND COALESCE(ciclo_fechado, FALSE) = FALSE
+                """,
+                (str(cliente_id),),
+            )
+            row = cur.fetchone()
+            return int(row[0] or 0) if row else 0
+    except Exception:
+        return None
 
 
 def _formatar_moeda(valor: float) -> str:
@@ -150,7 +179,7 @@ def _carregar_historico_ciclos_supabase(cliente_id: str) -> pd.DataFrame:
             query = f"""
                 SELECT {", ".join(sel_cols)}
                 FROM public.fechamentos_ciclo
-                WHERE cliente_id = %s
+                WHERE cliente_id::text = %s
                 ORDER BY {order_clause}
                 LIMIT 30
             """
@@ -369,9 +398,10 @@ def renderizar_aba_fechamento(loja_nome: str = ""):
     chave_unica_ciclo = _gerar_chave_unica_ciclo(cliente_id, df_movs_sessao, base_df)
 
     # Verifica diretamente no banco quantas movimentações diárias estão abertas (ciclo_fechado = FALSE)
-    try:
-        dias_abertos_db = int(contar_movimentacoes_abertas_db(cliente_id))
-    except Exception:
+    dias_db = _contar_dias_abertos_seguro(cliente_id)
+    if dias_db is not None:
+        dias_abertos_db = dias_db
+    else:
         dias_abertos_db = len(df_movs_sessao) if isinstance(df_movs_sessao, pd.DataFrame) else 0
 
     if "ciclos_encerrados_sessao" not in st.session_state:
@@ -424,12 +454,17 @@ def renderizar_aba_fechamento(loja_nome: str = ""):
                     "perda_ruptura_total": perda_ruptura_total,
                 }
 
-                gravou_novo = encerrar_ciclo_e_resetar_movimentacoes_db(
-                    cliente_id=cliente_id,
-                    df_ind=base_df,
-                    resumo_kpi=resumo_kpi,
-                    chave_unica_ciclo=chave_unica_ciclo,
-                )
+                sig = inspect.signature(encerrar_ciclo_e_resetar_movimentacoes_db)
+                kwargs_chamada = {
+                    "cliente_id": cliente_id,
+                    "df_ind": base_df,
+                    "resumo_kpi": resumo_kpi,
+                }
+                if "chave_unica_ciclo" in sig.parameters:
+                    kwargs_chamada["chave_unica_ciclo"] = chave_unica_ciclo
+
+                resultado_db = encerrar_ciclo_e_resetar_movimentacoes_db(**kwargs_chamada)
+                gravou_novo = True if resultado_db is None else bool(resultado_db)
 
                 df_prod_novo = carregar_produtos_cliente(cliente_id)
                 st.session_state["df_xml_consolidado"] = df_prod_novo

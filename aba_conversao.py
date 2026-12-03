@@ -19,24 +19,58 @@ def _detectar_suspeitos_conversao(df_consolidado: pd.DataFrame, df_movs: pd.Data
         df.loc[df["Fator_Conversao"] <= 0, "Fator_Conversao"] = 1.0
 
     mapa_un_entrada = {}
+    mapa_custo_entrada = {}
+    mapa_preco_saida = {}
+
     if df_movs is not None and not df_movs.empty and "Tipo" in df_movs.columns:
-        entradas = df_movs[df_movs["Tipo"] == "Entrada"].copy()
+        movs_tmp = df_movs.copy()
+        movs_tmp["SKU"] = movs_tmp["SKU"].astype(str).str.strip()
+        tipo_norm = movs_tmp["Tipo"].astype(str).str.strip().str.upper()
+
+        entradas = movs_tmp[tipo_norm == "ENTRADA"].copy()
         col_un = next((c for c in ["Unidade", "uCom", "UN"] if c in entradas.columns), None)
         if col_un and not entradas.empty:
-            entradas["SKU"] = entradas["SKU"].astype(str).str.strip()
             mapa_un_entrada = (
                 entradas.groupby("SKU")[col_un]
-                .agg(lambda s: s.dropna().astype(str).str.upper().iloc[0] if not s.dropna().empty else "UN")
+                .agg(lambda s: s.dropna().astype(str).str.strip().str.upper().iloc[0] if not s.dropna().empty else "UN")
                 .to_dict()
             )
+
+        col_val_ent = next((c for c in ["Valor_Unitario", "Custo_Unitario", "vUnCom"] if c in entradas.columns), None)
+        if col_val_ent and not entradas.empty:
+            entradas["_val_tmp"] = pd.to_numeric(entradas[col_val_ent], errors="coerce").fillna(0.0)
+            if "Fator_Aplicado" in entradas.columns:
+                fat_tmp = pd.to_numeric(entradas["Fator_Aplicado"], errors="coerce").fillna(1.0)
+                fat_tmp = np.where(fat_tmp <= 0, 1.0, fat_tmp)
+                entradas["_val_tmp"] = entradas["_val_tmp"] * fat_tmp
+            ent_valid = entradas[entradas["_val_tmp"] > 0]
+            if not ent_valid.empty:
+                mapa_custo_entrada = ent_valid.groupby("SKU")["_val_tmp"].mean().to_dict()
+
+        saidas = movs_tmp[tipo_norm == "SAIDA"].copy()
+        col_val_sai = next((c for c in ["Valor_Unitario", "Preco_Venda", "vUnCom"] if c in saidas.columns), None)
+        if col_val_sai and not saidas.empty:
+            saidas["_val_tmp"] = pd.to_numeric(saidas[col_val_sai], errors="coerce").fillna(0.0)
+            sai_valid = saidas[saidas["_val_tmp"] > 0]
+            if not sai_valid.empty:
+                mapa_preco_saida = sai_valid.groupby("SKU")["_val_tmp"].mean().to_dict()
 
     df["Unidade_Entrada_XML"] = df["SKU"].map(mapa_un_entrada).fillna("-")
 
     col_custo = next((c for c in ["Custo_Unitario", "Valor_Unit_Entrada", "Custo_Medio"] if c in df.columns), None)
     col_preco = next((c for c in ["Preco_Venda", "Valor_Unit_Saida", "Preco_Medio"] if c in df.columns), None)
 
-    custo_val = pd.to_numeric(df[col_custo], errors="coerce").fillna(0.0) if col_custo else pd.Series(0.0, index=df.index)
-    preco_val = pd.to_numeric(df[col_preco], errors="coerce").fillna(0.0) if col_preco else pd.Series(0.0, index=df.index)
+    custo_df = pd.to_numeric(df[col_custo], errors="coerce").fillna(0.0) if col_custo else pd.Series(0.0, index=df.index)
+    preco_df = pd.to_numeric(df[col_preco], errors="coerce").fillna(0.0) if col_preco else pd.Series(0.0, index=df.index)
+
+    custo_mov = df["SKU"].map(mapa_custo_entrada).fillna(0.0)
+    preco_mov = df["SKU"].map(mapa_preco_saida).fillna(0.0)
+
+    custo_val = np.where(custo_df > 0, custo_df, custo_mov)
+    preco_val = np.where(preco_df > 0, preco_df, preco_mov)
+
+    custo_val = pd.Series(custo_val, index=df.index, dtype=float)
+    preco_val = pd.Series(preco_val, index=df.index, dtype=float)
 
     unidades_embalagem = {"CX", "CXA", "FD", "FARDO", "PCT", "PACOTE", "DP", "DISPLAY", "DZ", "SC", "SACO"}
     alerta_un = df["Unidade_Entrada_XML"].isin(unidades_embalagem)
@@ -48,10 +82,16 @@ def _detectar_suspeitos_conversao(df_consolidado: pd.DataFrame, df_movs: pd.Data
         np.where(alerta_un | alerta_preco, "⚠️ Revisar (Possível Caixa/Fardo)", "🟢 OK"),
     )
 
-    fator_sugerido = np.where(
-        (alerta_preco) & (df["Fator_Conversao"] == 1.0),
+    fator_calculado = np.where(
+        (custo_val > 0) & (preco_val > 0) & (custo_val > (preco_val * 1.5)),
         np.maximum(1.0, np.round(custo_val / np.where(preco_val > 0, preco_val, 1.0))),
+        1.0,
+    )
+
+    fator_sugerido = np.where(
+        df["Fator_Conversao"] > 1.0,
         df["Fator_Conversao"],
+        fator_calculado,
     )
     df["Fator_Sugerido"] = fator_sugerido.astype(float)
     df["_Custo_Base"] = custo_val
@@ -83,7 +123,7 @@ def aplicar_fator_conversao(
     if not base_m.empty and "SKU" in base_m.columns and "Tipo" in base_m.columns:
         base_m["SKU"] = base_m["SKU"].astype(str).str.strip()
         fator_series = base_m["SKU"].map(mapa_fatores).fillna(1.0)
-        mask_entrada = base_m["Tipo"] == "Entrada"
+        mask_entrada = base_m["Tipo"].astype(str).str.strip().str.upper() == "ENTRADA"
 
         if "Quantidade_Original_XML" not in base_m.columns and "Quantidade" in base_m.columns:
             base_m["Quantidade_Original_XML"] = pd.to_numeric(base_m["Quantidade"], errors="coerce").fillna(0.0)
@@ -126,7 +166,6 @@ def _persistir_conversao_nuvem(mapa_fatores: dict[str, float], novo_consolidado:
     cliente_id = st.session_state.get("cliente_id_ativo")
     if not cliente_id:
         return
-    # Atualiza o fator no cadastro de produtos e recalcula diretamente dentro do JSONB diário
     atualizar_fatores_conversao_db(cliente_id, mapa_fatores)
     salvar_produtos_upsert(cliente_id, novo_consolidado)
 
@@ -146,15 +185,25 @@ def renderizar_aba_conversao():
         st.info("Nenhum dado consolidado encontrado. Processe os arquivos XML na Etapa 2 primeiro.")
         return
 
+    if "editor_conversao_ver" not in st.session_state:
+        st.session_state["editor_conversao_ver"] = 0
+
     df_consolidado = st.session_state["df_xml_consolidado"]
     df_movs = st.session_state.get("df_movs_detalhadas", pd.DataFrame())
 
-    base_analise = st.session_state.get("_Backup_Consolidado_Original", df_consolidado).copy()
+    # Garante que os backups originais sejam salvos antes da primeira modificação
+    if "_Backup_Consolidado_Original" not in st.session_state:
+        st.session_state["_Backup_Consolidado_Original"] = df_consolidado.copy()
+    if "_Backup_Movs_Original" not in st.session_state and df_movs is not None and not df_movs.empty:
+        st.session_state["_Backup_Movs_Original"] = df_movs.copy()
+
+    base_analise = st.session_state["_Backup_Consolidado_Original"].copy()
     if "Fator_Conversao" in df_consolidado.columns:
         mapa_atual = dict(zip(df_consolidado["SKU"].astype(str).str.strip(), df_consolidado["Fator_Conversao"]))
         base_analise["Fator_Conversao"] = base_analise["SKU"].astype(str).str.strip().map(mapa_atual).fillna(1.0)
 
-    df_analise = _detectar_suspeitos_conversao(base_analise, df_movs)
+    base_movs_analise = st.session_state.get("_Backup_Movs_Original", df_movs)
+    df_analise = _detectar_suspeitos_conversao(base_analise, base_movs_analise)
 
     qtd_suspeitos = int((df_analise["Alerta_Conversao"].str.startswith("⚠️")).sum())
     qtd_ajustados = int((df_analise["Fator_Conversao"] > 1.0).sum())
@@ -234,6 +283,8 @@ def renderizar_aba_conversao():
     ]
     cols_editor = [c for c in cols_editor if c in df_view.columns]
 
+    editor_key = f"editor_fator_conversao_v{st.session_state['editor_conversao_ver']}"
+
     df_editado = st.data_editor(
         df_view[cols_editor],
         column_config={
@@ -255,7 +306,7 @@ def renderizar_aba_conversao():
         },
         use_container_width=True,
         hide_index=True,
-        key="editor_fator_conversao",
+        key=editor_key,
     )
 
     col_btn1, col_btn2 = st.columns(2)
@@ -270,6 +321,7 @@ def renderizar_aba_conversao():
             st.session_state["df_movs_detalhadas"] = novas_movs
 
         _persistir_conversao_nuvem(mapa_final, novo_consolidado, novas_movs)
+        st.session_state["editor_conversao_ver"] += 1
         st.success("Fatores salvos no Supabase! Saldos e custos unitários recalculados.")
         st.rerun()
 
@@ -281,5 +333,6 @@ def renderizar_aba_conversao():
             st.session_state["df_movs_detalhadas"] = novas_movs
 
         _persistir_conversao_nuvem(mapa_sugestoes, novo_consolidado, novas_movs)
+        st.session_state["editor_conversao_ver"] += 1
         st.success("Sugestões aplicadas e salvas no Supabase!")
         st.rerun()

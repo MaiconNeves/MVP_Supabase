@@ -733,3 +733,95 @@ def arquivar_movimentacoes_abertas(cliente_id: str):
             (cliente_id,),
         )
         conn.commit()
+
+
+# ==============================================================================
+# CANCELAMENTO DE CICLO ABERTO (LIMPEZA DE MOVIMENTAÇÕES E LIBERAÇÃO DE XMLS)
+# ==============================================================================
+
+
+def obter_resumo_ciclo_aberto_db(cliente_id: str) -> dict:
+    """
+    Retorna resumo detalhado das movimentações e XMLs ainda não encerrados
+    (ciclo_fechado = FALSE) para exibição na barra lateral e confirmação.
+    """
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT
+                COUNT(*)::int AS dias_abertos,
+                MIN(data_emissao)::text AS data_inicio,
+                MAX(data_emissao)::text AS data_fim
+            FROM public.movimentacoes_diarias
+            WHERE cliente_id = %s::uuid
+              AND COALESCE(ciclo_fechado, FALSE) = FALSE;
+            """,
+            (cliente_id,),
+        )
+        row_mov = cur.fetchone() or {}
+
+        cur.execute(
+            """
+            SELECT COUNT(*)::int AS total_xmls
+            FROM public.xmls_processados
+            WHERE cliente_id = %s::uuid
+              AND COALESCE(ciclo_fechado, FALSE) = FALSE;
+            """,
+            (cliente_id,),
+        )
+        row_xml = cur.fetchone() or {}
+
+    return {
+        "dias_abertos": int(row_mov.get("dias_abertos") or 0),
+        "data_inicio": row_mov.get("data_inicio"),
+        "data_fim": row_mov.get("data_fim"),
+        "total_xmls": int(row_xml.get("total_xmls") or 0),
+    }
+
+
+def cancelar_ciclo_aberto_db(cliente_id: str) -> dict:
+    """
+    Cancela o ciclo em aberto de forma atômica:
+    1. Apaga os registros em public.movimentacoes_diarias com ciclo_fechado = FALSE.
+    2. Apaga os registros em public.xmls_processados com ciclo_fechado = FALSE,
+       liberando os XMLs daquele período para serem reimportados novamente.
+    3. Restaura saldo_atual = qtd_inicial na tabela public.produtos (preservando o
+       fechamento do ciclo anterior).
+    """
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            DELETE FROM public.movimentacoes_diarias
+            WHERE cliente_id = %s::uuid
+              AND COALESCE(ciclo_fechado, FALSE) = FALSE;
+            """,
+            (cliente_id,),
+        )
+        dias_removidos = cur.rowcount or 0
+
+        cur.execute(
+            """
+            DELETE FROM public.xmls_processados
+            WHERE cliente_id = %s::uuid
+              AND COALESCE(ciclo_fechado, FALSE) = FALSE;
+            """,
+            (cliente_id,),
+        )
+        xmls_liberados = cur.rowcount or 0
+
+        cur.execute(
+            """
+            UPDATE public.produtos
+            SET saldo_atual = qtd_inicial,
+                atualizado_em = now()
+            WHERE cliente_id = %s::uuid;
+            """,
+            (cliente_id,),
+        )
+
+        conn.commit()
+
+    return {
+        "dias_removidos": int(dias_removidos),
+        "xmls_liberados": int(xmls_liberados),
+    }

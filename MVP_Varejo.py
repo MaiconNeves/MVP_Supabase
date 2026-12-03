@@ -11,11 +11,13 @@ from aba_indicadores import renderizar_aba_indicadores
 from aba_whatsapp_db import renderizar_aba_fechamento
 from db_supabase import (
     arquivar_movimentacoes_abertas,
+    cancelar_ciclo_aberto_db,
     listar_clientes,
     criar_cliente,
     carregar_produtos_cliente,
     carregar_movimentacoes_cliente,
     listar_chaves_existentes_cliente,
+    obter_resumo_ciclo_aberto_db,
     salvar_produtos_upsert,
     salvar_movimentacoes_db,
 )
@@ -128,8 +130,8 @@ def _carregar_planilha_universal(arquivo) -> pd.DataFrame:
             primeira_linha = linhas[0] if linhas else ""
             if ";" in primeira_linha:
                 sep = ";"
-            elif "\t" in primeira_linha:
-                sep = "\t"
+            elif "	" in primeira_linha:
+                sep = "	"
             else:
                 sep = ","
             return pd.read_csv(io.StringIO(texto), sep=sep, dtype=str)
@@ -950,22 +952,74 @@ def main():
             _carregar_dados_cliente_na_sessao(cliente_id)
             st.rerun()
 
-        # Indicador visual do status do ciclo atual na barra lateral
-        df_movs_ativo = st.session_state.get("df_movs_detalhadas", pd.DataFrame())
-        if df_movs_ativo is not None and not df_movs_ativo.empty:
-            qtd_notas_abertas = len(st.session_state.get("chaves_xml_lidas", set()))
-            st.success(f"🟢 Ciclo Aberto: {qtd_notas_abertas} nota(s) / {len(df_movs_ativo)} mov(s)")
+        if "msg_cancelamento_ciclo" in st.session_state:
+            st.success(st.session_state.pop("msg_cancelamento_ciclo"))
+
+        # Indicador visual do status do ciclo atual e botão Cancelar Ciclo Aberto
+        resumo_aberto = obter_resumo_ciclo_aberto_db(cliente_id)
+        dias_abertos = resumo_aberto.get("dias_abertos", 0)
+        total_xmls_abertos = resumo_aberto.get("total_xmls", 0)
+
+        if dias_abertos > 0:
+            dt_min_raw = resumo_aberto.get("data_min", "")
+            dt_max_raw = resumo_aberto.get("data_max", "")
+            periodo_txt = ""
+            if dt_min_raw and dt_max_raw:
+                try:
+                    d1 = datetime.strptime(dt_min_raw[:10], "%Y-%m-%d").strftime("%d/%m/%Y")
+                    d2 = datetime.strptime(dt_max_raw[:10], "%Y-%m-%d").strftime("%d/%m/%Y")
+                    periodo_txt = f" ({d1} a {d2})"
+                except Exception:
+                    periodo_txt = f" ({dt_min_raw} a {dt_max_raw})"
+
+            st.success(
+                f"🟢 **Ciclo Aberto:** {dias_abertos} dia(s){periodo_txt} | {total_xmls_abertos} XML(s)"
+            )
+
+            with st.expander("🗑️ Cancelar Ciclo Aberto", expanded=False):
+                st.caption(
+                    "Remove todas as movimentações em aberto (ciclo_fechado = FALSE), "
+                    "libera os XMLs deste período para reimportação e restaura o saldo inicial anterior."
+                )
+                confirmar_cancel = st.checkbox(
+                    "Confirmar exclusão do ciclo aberto",
+                    key=f"chk_cancelar_ciclo_{cliente_id}",
+                )
+                if st.button(
+                    "🗑️ Cancelar Ciclo Aberto",
+                    type="secondary",
+                    use_container_width=True,
+                    disabled=not confirmar_cancel,
+                    key=f"btn_cancelar_ciclo_{cliente_id}",
+                ):
+                    with st.spinner("Cancelando ciclo aberto e liberando XMLs..."):
+                        resultado = cancelar_ciclo_aberto_db(cliente_id)
+                        _carregar_dados_cliente_na_sessao(cliente_id)
+                        st.session_state["xml_uploader_iteracao"] = (
+                            st.session_state.get("xml_uploader_iteracao", 0) + 1
+                        )
+                        st.session_state["msg_cancelamento_ciclo"] = (
+                            f"Ciclo cancelado! {resultado['dias_removidos']} dia(s) removido(s) "
+                            f"e {resultado['xmls_liberados']} XML(s) liberado(s) para reimportação."
+                        )
+                    st.rerun()
         else:
             st.info("🔒 Ciclo Fechado / Aguardando novos XMLs")
 
         st.divider()
         st.info(
-            "Fluxo Recomendado:\n"
-            "1. Defina o Ponto de Partida (EAN)\n"
-            "2. Processe os XMLs\n"
-            "3. Ajuste Caixas → Unidades\n"
-            "4. Analise Compras e Rupturas\n"
-            "5. Registre Ajustes e Quebras\n"
+            "Fluxo Recomendado:
+"
+            "1. Defina o Ponto de Partida (EAN)
+"
+            "2. Processe os XMLs
+"
+            "3. Ajuste Caixas → Unidades
+"
+            "4. Analise Compras e Rupturas
+"
+            "5. Registre Ajustes e Quebras
+"
             "6. Feche o Ciclo na Nuvem"
         )
 

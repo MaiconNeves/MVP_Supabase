@@ -130,8 +130,8 @@ def _carregar_planilha_universal(arquivo) -> pd.DataFrame:
             primeira_linha = linhas[0] if linhas else ""
             if ";" in primeira_linha:
                 sep = ";"
-            elif "	" in primeira_linha:
-                sep = "	"
+            elif "\t" in primeira_linha:
+                sep = "\t"
             else:
                 sep = ","
             return pd.read_csv(io.StringIO(texto), sep=sep, dtype=str)
@@ -1008,18 +1008,12 @@ def main():
 
         st.divider()
         st.info(
-            "Fluxo Recomendado:
-"
-            "1. Defina o Ponto de Partida (EAN)
-"
-            "2. Processe os XMLs
-"
-            "3. Ajuste Caixas → Unidades
-"
-            "4. Analise Compras e Rupturas
-"
-            "5. Registre Ajustes e Quebras
-"
+            "Fluxo Recomendado:\n"
+            "1. Defina o Ponto de Partida (EAN)\n"
+            "2. Processe os XMLs\n"
+            "3. Ajuste Caixas → Unidades\n"
+            "4. Analise Compras e Rupturas\n"
+            "5. Registre Ajustes e Quebras\n"
             "6. Feche o Ciclo na Nuvem"
         )
 

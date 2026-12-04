@@ -274,6 +274,23 @@ def renderizar_aba_entradas_saidas():
             )
             df_movs["Quantidade"] = df_movs["Quantidade_Original_XML"] * df_movs["Fator_Aplicado"]
 
+            movs_anteriores = st.session_state.get("df_movs_detalhadas", pd.DataFrame())
+            if movs_anteriores is not None and not movs_anteriores.empty:
+                df_movs_total = pd.concat([movs_anteriores, df_movs], ignore_index=True)
+            else:
+                df_movs_total = df_movs.copy()
+            st.session_state["df_movs_detalhadas"] = df_movs_total
+            st.session_state["df_xml_consolidado"] = df_base
+
+            for chave_cache in [
+                "backup_consolidado_original",
+                "backup_movs_original",
+                "mapa_sugestoes_iniciais",
+                "_Backup_Consolidado_Original",
+                "_Backup_Movs_Original",
+            ]:
+                st.session_state.pop(chave_cache, None)
+
             if cliente_id:
                 salvar_movimentacoes_db(cliente_id, df_movs)
                 salvar_produtos_upsert(cliente_id, df_base)

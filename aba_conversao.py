@@ -108,13 +108,13 @@ def aplicar_fator_conversao(
     df_c = df_consolidado.copy()
     df_c["SKU"] = df_c["SKU"].astype(str).str.strip()
 
-    if "_Backup_Movs_Original" not in st.session_state and df_movs is not None:
-        st.session_state["_Backup_Movs_Original"] = df_movs.copy()
-    if "_Backup_Consolidado_Original" not in st.session_state:
-        st.session_state["_Backup_Consolidado_Original"] = df_c.copy()
+    if "backup_movs_original" not in st.session_state and df_movs is not None:
+        st.session_state["backup_movs_original"] = df_movs.copy()
+    if "backup_consolidado_original" not in st.session_state:
+        st.session_state["backup_consolidado_original"] = df_c.copy()
 
-    base_c = st.session_state["_Backup_Consolidado_Original"].copy()
-    base_m = st.session_state.get("_Backup_Movs_Original", df_movs).copy() if df_movs is not None else pd.DataFrame()
+    base_c = st.session_state["backup_consolidado_original"].copy()
+    base_m = st.session_state.get("backup_movs_original", df_movs).copy() if df_movs is not None else pd.DataFrame()
 
     base_c["SKU"] = base_c["SKU"].astype(str).str.strip()
     base_c["Fator_Conversao"] = base_c["SKU"].map(mapa_fatores).fillna(1.0)
@@ -193,19 +193,39 @@ def renderizar_aba_conversao():
     df_consolidado = st.session_state["df_xml_consolidado"]
     df_movs = st.session_state.get("df_movs_detalhadas", pd.DataFrame())
 
-    # Garante que os backups originais sejam salvos antes da primeira modificação
-    if "_Backup_Consolidado_Original" not in st.session_state:
-        st.session_state["_Backup_Consolidado_Original"] = df_consolidado.copy()
-    if "_Backup_Movs_Original" not in st.session_state and df_movs is not None and not df_movs.empty:
-        st.session_state["_Backup_Movs_Original"] = df_movs.copy()
+    # Chaves sem underscore inicial para o Streamlit não descartar entre reruns
+    if "backup_consolidado_original" not in st.session_state:
+        st.session_state["backup_consolidado_original"] = df_consolidado.copy()
+    if "backup_movs_original" not in st.session_state and df_movs is not None and not df_movs.empty:
+        st.session_state["backup_movs_original"] = df_movs.copy()
 
-    base_analise = st.session_state["_Backup_Consolidado_Original"].copy()
+    base_analise = st.session_state["backup_consolidado_original"].copy()
+    base_analise["SKU"] = base_analise["SKU"].astype(str).str.strip()
+
     if "Fator_Conversao" in df_consolidado.columns:
         mapa_atual = dict(zip(df_consolidado["SKU"].astype(str).str.strip(), df_consolidado["Fator_Conversao"]))
-        base_analise["Fator_Conversao"] = base_analise["SKU"].astype(str).str.strip().map(mapa_atual).fillna(1.0)
+        base_analise["Fator_Conversao"] = base_analise["SKU"].map(mapa_atual).fillna(1.0)
 
-    base_movs_analise = st.session_state.get("_Backup_Movs_Original", df_movs)
+    base_movs_analise = st.session_state.get("backup_movs_original", df_movs)
     df_analise = _detectar_suspeitos_conversao(base_analise, base_movs_analise)
+
+    # Trava as sugestões iniciais na sessão para não zerarem após a primeira conversão
+    if "mapa_sugestoes_iniciais" not in st.session_state:
+        st.session_state["mapa_sugestoes_iniciais"] = dict(
+            zip(df_analise["SKU"], df_analise["Fator_Sugerido"])
+        )
+    else:
+        for sku_item, sug_item in zip(df_analise["SKU"], df_analise["Fator_Sugerido"]):
+            if sug_item > 1.0 and st.session_state["mapa_sugestoes_iniciais"].get(sku_item, 1.0) <= 1.0:
+                st.session_state["mapa_sugestoes_iniciais"][sku_item] = sug_item
+
+    df_analise["Fator_Sugerido"] = (
+        df_analise["SKU"]
+        .map(st.session_state["mapa_sugestoes_iniciais"])
+        .fillna(df_analise["Fator_Sugerido"])
+        .astype(float)
+    )
+    df_analise["Fator_Sugerido"] = np.maximum(df_analise["Fator_Sugerido"], df_analise["Fator_Conversao"])
 
     qtd_suspeitos = int((df_analise["Alerta_Conversao"].str.startswith("⚠️")).sum())
     qtd_ajustados = int((df_analise["Fator_Conversao"] > 1.0).sum())
@@ -229,7 +249,7 @@ def renderizar_aba_conversao():
                         )
                     )
                     df_analise["Fator_Conversao"] = df_analise["SKU"].map(mapa_imp).fillna(df_analise["Fator_Conversao"])
-                    st.success("Tabela De-Para carregada! Clique em 'Aplicar Conversões' abaixo para salvar na nuvem.")
+                    st.success("Tabela De-Para carregada! Clique em 'Aplicar Fatores' abaixo para salvar na nuvem.")
                 else:
                     st.error("O CSV precisa ter as colunas 'SKU' e 'Fator_Conversao'.")
             except Exception as e:
@@ -326,14 +346,14 @@ def renderizar_aba_conversao():
         st.session_state["editor_conversao_ver"] += 1
         if salvou:
             st.success("Fatores salvos no Supabase! Saldos e custos unitários recalculados.")
-        st.rerun()
+            st.rerun()
 
     if col_btn2.button("✨ Aceitar Todas as Sugestões Automáticas", use_container_width=True):
         mapa_sugestoes = {}
         for row in df_analise.itertuples(index=False):
             sku = str(row.SKU).strip()
             atual = float(row.Fator_Conversao)
-            sugerido = float(row.Fator_Sugerido)
+            sugerido = float(st.session_state["mapa_sugestoes_iniciais"].get(sku, row.Fator_Sugerido))
             mapa_sugestoes[sku] = sugerido if sugerido > 1.0 else atual
 
         qtd_alterados = sum(1 for v in mapa_sugestoes.values() if v > 1.0)
@@ -352,4 +372,4 @@ def renderizar_aba_conversao():
             st.session_state["editor_conversao_ver"] += 1
             if salvou:
                 st.success(f"{qtd_alterados} sugestões aplicadas e salvas no Supabase!")
-            st.rerun()
+                st.rerun()

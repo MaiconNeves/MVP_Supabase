@@ -162,12 +162,14 @@ def aplicar_fator_conversao(
     return base_c, base_m
 
 
-def _persistir_conversao_nuvem(mapa_fatores: dict[str, float], novo_consolidado: pd.DataFrame, novas_movs: pd.DataFrame):
+def _persistir_conversao_nuvem(mapa_fatores: dict[str, float], novo_consolidado: pd.DataFrame, novas_movs: pd.DataFrame) -> bool:
     cliente_id = st.session_state.get("cliente_id_ativo")
     if not cliente_id:
-        return
+        st.error("Erro: Nenhum cliente ativo identificado na sessão ('cliente_id_ativo'). Os dados não foram enviados ao Supabase.")
+        return False
     atualizar_fatores_conversao_db(cliente_id, mapa_fatores)
     salvar_produtos_upsert(cliente_id, novo_consolidado)
+    return True
 
 
 def renderizar_aba_conversao():
@@ -320,19 +322,34 @@ def renderizar_aba_conversao():
         if not novas_movs.empty:
             st.session_state["df_movs_detalhadas"] = novas_movs
 
-        _persistir_conversao_nuvem(mapa_final, novo_consolidado, novas_movs)
+        salvou = _persistir_conversao_nuvem(mapa_final, novo_consolidado, novas_movs)
         st.session_state["editor_conversao_ver"] += 1
-        st.success("Fatores salvos no Supabase! Saldos e custos unitários recalculados.")
+        if salvou:
+            st.success("Fatores salvos no Supabase! Saldos e custos unitários recalculados.")
         st.rerun()
 
     if col_btn2.button("✨ Aceitar Todas as Sugestões Automáticas", use_container_width=True):
-        mapa_sugestoes = dict(zip(df_analise["SKU"], df_analise["Fator_Sugerido"]))
-        novo_consolidado, novas_movs = aplicar_fator_conversao(df_consolidado, df_movs, mapa_sugestoes)
-        st.session_state["df_xml_consolidado"] = novo_consolidado
-        if not novas_movs.empty:
-            st.session_state["df_movs_detalhadas"] = novas_movs
+        mapa_sugestoes = {}
+        for row in df_analise.itertuples(index=False):
+            sku = str(row.SKU).strip()
+            atual = float(row.Fator_Conversao)
+            sugerido = float(row.Fator_Sugerido)
+            mapa_sugestoes[sku] = sugerido if sugerido > 1.0 else atual
 
-        _persistir_conversao_nuvem(mapa_sugestoes, novo_consolidado, novas_movs)
-        st.session_state["editor_conversao_ver"] += 1
-        st.success("Sugestões aplicadas e salvas no Supabase!")
-        st.rerun()
+        qtd_alterados = sum(1 for v in mapa_sugestoes.values() if v > 1.0)
+        if qtd_alterados == 0:
+            st.warning(
+                "Nenhuma sugestão maior que 1 foi encontrada. "
+                "Verifique se 'Custo Nota (R$)' e 'Preço Venda (R$)' estão preenchidos corretamente."
+            )
+        else:
+            novo_consolidado, novas_movs = aplicar_fator_conversao(df_consolidado, df_movs, mapa_sugestoes)
+            st.session_state["df_xml_consolidado"] = novo_consolidado
+            if not novas_movs.empty:
+                st.session_state["df_movs_detalhadas"] = novas_movs
+
+            salvou = _persistir_conversao_nuvem(mapa_sugestoes, novo_consolidado, novas_movs)
+            st.session_state["editor_conversao_ver"] += 1
+            if salvou:
+                st.success(f"{qtd_alterados} sugestões aplicadas e salvas no Supabase!")
+            st.rerun()

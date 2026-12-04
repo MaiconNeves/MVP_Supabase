@@ -43,6 +43,18 @@ st.set_page_config(
 )
 
 
+def _limpar_cache_conversao():
+    """Remove os caches temporários da aba de conversão para forçar recálculo atualizado."""
+    for k_bak in [
+        "_Backup_Movs_Original",
+        "_Backup_Consolidado_Original",
+        "backup_movs_original",
+        "backup_consolidado_original",
+        "mapa_sugestoes_iniciais",
+    ]:
+        st.session_state.pop(k_bak, None)
+
+
 def _inicializar_estado():
     """Garante que todas as chaves necessárias existam no st.session_state."""
     defaults = {
@@ -61,9 +73,8 @@ def _inicializar_estado():
 
 def _carregar_dados_cliente_na_sessao(cliente_id: str):
     """Hidrata o st.session_state com os dados persistidos no Supabase para o cliente ativo."""
-    for k_bak in ["_Backup_Movs_Original", "_Backup_Consolidado_Original", "df_indicadores_calculados"]:
-        if k_bak in st.session_state:
-            del st.session_state[k_bak]
+    _limpar_cache_conversao()
+    st.session_state.pop("df_indicadores_calculados", None)
 
     st.session_state["itens_coletados"] = {}
     df_prod = carregar_produtos_cliente(cliente_id)
@@ -589,9 +600,7 @@ def _renderizar_etapa_2_xmls():
                 )
                 st.rerun()
 
-            for k_bak in ["_Backup_Movs_Original", "_Backup_Consolidado_Original"]:
-                if k_bak in st.session_state:
-                    del st.session_state[k_bak]
+            _limpar_cache_conversao()
 
             st.session_state["df_xml_consolidado"] = df_cons
             st.session_state["df_movs_detalhadas"] = df_movs

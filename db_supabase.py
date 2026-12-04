@@ -453,15 +453,19 @@ def atualizar_fatores_conversao_db(cliente_id: str, mapa_fatores: dict[str, floa
     """
     Atualiza o fator de conversão em public.produtos e recalcula ent_un
     diretamente dentro do JSONB de movimentacoes_diarias abertas.
+    Garante também que produtos ainda não persistidos sejam inseridos (UPSERT)
+    e retorna a contagem de SKUs processados.
     """
-    if not mapa_fatores:
-        return
+    if not cliente_id or not mapa_fatores:
+        return 0
 
     mapa_limpo = {
         str(k).strip(): max(1.0, float(v or 1.0))
         for k, v in mapa_fatores.items()
         if str(k).strip()
     }
+    if not mapa_limpo:
+        return 0
 
     with get_conn() as conn, conn.cursor() as cur:
         for sku, fator in mapa_limpo.items():
@@ -512,12 +516,13 @@ def atualizar_fatores_conversao_db(cliente_id: str, mapa_fatores: dict[str, floa
                     SET resumo_skus = %s, atualizado_em = now()
                     WHERE cliente_id = %s::uuid
                       AND data_emissao = %s
-                      AND ciclo_fechado = FALSE;
+                      AND COALESCE(ciclo_fechado, FALSE) = FALSE;
                     """,
                     (Jsonb(resumo), cliente_id, d["data_emissao"]),
                 )
 
         conn.commit()
+    return len(mapa_limpo)
 
 
 # ==============================================================================

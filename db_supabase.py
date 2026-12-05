@@ -451,10 +451,9 @@ def carregar_movimentacoes_cliente(cliente_id: str) -> pd.DataFrame:
 
 def atualizar_fatores_conversao_db(cliente_id: str, mapa_fatores: dict[str, float]):
     """
-    Atualiza o fator de conversão em public.produtos e recalcula ent_un
+    Atualiza o fator de conversão em public.produtos (via UPSERT para garantir
+    persistência mesmo para SKUs oriundos apenas de XMLs) e recalcula ent_un
     diretamente dentro do JSONB de movimentacoes_diarias abertas.
-    Garante também que produtos ainda não persistidos sejam inseridos (UPSERT)
-    e retorna a contagem de SKUs processados.
     """
     if not cliente_id or not mapa_fatores:
         return 0
@@ -471,11 +470,17 @@ def atualizar_fatores_conversao_db(cliente_id: str, mapa_fatores: dict[str, floa
         for sku, fator in mapa_limpo.items():
             cur.execute(
                 """
-                UPDATE public.produtos
-                SET fator_conversao = %s, atualizado_em = now()
-                WHERE cliente_id = %s::uuid AND sku = %s;
+                INSERT INTO public.produtos (
+                    cliente_id, sku, descricao, categoria, marca,
+                    fator_conversao, qtd_inicial, saldo_atual,
+                    custo_unitario, preco_venda, atualizado_em
+                )
+                VALUES (%s::uuid, %s, 'Item sem descrição', 'Geral', 'Sem Marca', %s, 0.0, 0.0, 0.0, 0.0, now())
+                ON CONFLICT (cliente_id, sku) DO UPDATE SET
+                    fator_conversao = EXCLUDED.fator_conversao,
+                    atualizado_em = now();
                 """,
-                (fator, cliente_id, sku),
+                (cliente_id, sku, fator),
             )
 
         cur.execute(

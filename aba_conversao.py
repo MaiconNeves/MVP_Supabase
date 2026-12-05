@@ -9,14 +9,11 @@ from db_supabase import (
 )
 
 
-def _norm_tipo(serie: pd.Series) -> pd.Series:
-    return (
-        serie.fillna("")
-        .astype(str)
-        .apply(lambda x: unicodedata.normalize("NFKD", x).encode("ASCII", "ignore").decode("ASCII"))
-        .str.strip()
-        .str.upper()
-    )
+def _norm_txt(val) -> str:
+    if pd.isna(val):
+        return ""
+    s = unicodedata.normalize("NFKD", str(val).strip())
+    return "".join(c for c in s if not unicodedata.combining(c)).upper()
 
 
 def _detectar_suspeitos_conversao(df_consolidado: pd.DataFrame, df_movs: pd.DataFrame) -> pd.DataFrame:
@@ -36,7 +33,7 @@ def _detectar_suspeitos_conversao(df_consolidado: pd.DataFrame, df_movs: pd.Data
     if df_movs is not None and not df_movs.empty and "Tipo" in df_movs.columns:
         movs_tmp = df_movs.copy()
         movs_tmp["SKU"] = movs_tmp["SKU"].astype(str).str.strip()
-        tipo_norm = _norm_tipo(movs_tmp["Tipo"])
+        tipo_norm = movs_tmp["Tipo"].apply(_norm_txt)
 
         entradas = movs_tmp[tipo_norm == "ENTRADA"].copy()
         col_un = next((c for c in ["Unidade", "uCom", "UN"] if c in entradas.columns), None)
@@ -74,11 +71,14 @@ def _detectar_suspeitos_conversao(df_consolidado: pd.DataFrame, df_movs: pd.Data
     custo_df = pd.to_numeric(df[col_custo], errors="coerce").fillna(0.0) if col_custo else pd.Series(0.0, index=df.index)
     preco_df = pd.to_numeric(df[col_preco], errors="coerce").fillna(0.0) if col_preco else pd.Series(0.0, index=df.index)
 
+    # Reconstrói o custo bruto da nota caso o df_consolidado já tenha sido dividido anteriormente
+    custo_df_bruto = custo_df * df["Fator_Conversao"]
+
     custo_mov = df["SKU"].map(mapa_custo_entrada).fillna(0.0)
     preco_mov = df["SKU"].map(mapa_preco_saida).fillna(0.0)
 
-    custo_val = np.where(custo_df > 0, custo_df, custo_mov)
-    preco_val = np.where(preco_df > 0, preco_df, preco_mov)
+    custo_val = np.where(custo_mov > 0, custo_mov, custo_df_bruto)
+    preco_val = np.where(preco_mov > 0, preco_mov, preco_df)
 
     custo_val = pd.Series(custo_val, index=df.index, dtype=float)
     preco_val = pd.Series(preco_val, index=df.index, dtype=float)
@@ -111,35 +111,50 @@ def _detectar_suspeitos_conversao(df_consolidado: pd.DataFrame, df_movs: pd.Data
     return df
 
 
+def _extrair_base_bruta(df_consolidado: pd.DataFrame) -> pd.DataFrame:
+    """Garante que a base de cálculo esteja sempre com quantidades e custos originais (sem fator aplicado)."""
+    base = df_consolidado.copy()
+    base["SKU"] = base["SKU"].astype(str).str.strip()
+    if "Fator_Conversao" in base.columns:
+        fator_antigo = pd.to_numeric(base["Fator_Conversao"], errors="coerce").fillna(1.0)
+        fator_antigo = np.where(fator_antigo <= 0, 1.0, fator_antigo)
+        if (fator_antigo > 1.0).any():
+            for col_ent in ["Total_Entradas", "Entradas"]:
+                if col_ent in base.columns:
+                    base[col_ent] = pd.to_numeric(base[col_ent], errors="coerce").fillna(0.0) / fator_antigo
+            for col_custo in ["Custo_Unitario", "Valor_Unit_Entrada", "Custo_Medio"]:
+                if col_custo in base.columns:
+                    base[col_custo] = pd.to_numeric(base[col_custo], errors="coerce").fillna(0.0) * fator_antigo
+            base["Fator_Conversao"] = 1.0
+    return base
+
+
 def aplicar_fator_conversao(
     df_consolidado: pd.DataFrame,
     df_movs: pd.DataFrame,
     mapa_fatores: dict[str, float],
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    df_c = df_consolidado.copy()
-    df_c["SKU"] = df_c["SKU"].astype(str).str.strip()
+    base_c = _extrair_base_bruta(df_consolidado)
+    base_m = df_movs.copy() if df_movs is not None else pd.DataFrame()
 
-    if "backup_movs_original" not in st.session_state and df_movs is not None and not df_movs.empty:
-        st.session_state["backup_movs_original"] = df_movs.copy()
-    if "backup_consolidado_original" not in st.session_state:
-        st.session_state["backup_consolidado_original"] = df_c.copy()
-
-    base_c = st.session_state["backup_consolidado_original"].copy()
-    base_m = st.session_state.get("backup_movs_original", df_movs).copy() if df_movs is not None else pd.DataFrame()
-
-    base_c["SKU"] = base_c["SKU"].astype(str).str.strip()
     base_c["Fator_Conversao"] = base_c["SKU"].map(mapa_fatores).fillna(1.0)
     base_c.loc[base_c["Fator_Conversao"] <= 0, "Fator_Conversao"] = 1.0
 
     if not base_m.empty and "SKU" in base_m.columns and "Tipo" in base_m.columns:
         base_m["SKU"] = base_m["SKU"].astype(str).str.strip()
         fator_series = base_m["SKU"].map(mapa_fatores).fillna(1.0)
-        mask_entrada = _norm_tipo(base_m["Tipo"]) == "ENTRADA"
+        fator_series = np.where(fator_series <= 0, 1.0, fator_series)
+        mask_entrada = base_m["Tipo"].apply(_norm_txt) == "ENTRADA"
+
+        # Restaura valores brutos nas movimentações antes de aplicar o novo fator
+        fator_previo = pd.to_numeric(base_m.get("Fator_Aplicado", 1.0), errors="coerce").fillna(1.0)
+        fator_previo = np.where(fator_previo <= 0, 1.0, fator_previo)
 
         if "Quantidade_Original_XML" not in base_m.columns and "Quantidade" in base_m.columns:
-            base_m["Quantidade_Original_XML"] = pd.to_numeric(base_m["Quantidade"], errors="coerce").fillna(0.0)
+            base_m["Quantidade_Original_XML"] = (
+                pd.to_numeric(base_m["Quantidade"], errors="coerce").fillna(0.0) / fator_previo
+            )
 
-        base_m.loc[mask_entrada, "Fator_Aplicado"] = fator_series[mask_entrada]
         if "Quantidade" in base_m.columns:
             base_m.loc[mask_entrada, "Quantidade"] = (
                 pd.to_numeric(base_m.loc[mask_entrada, "Quantidade_Original_XML"], errors="coerce").fillna(0.0)
@@ -147,10 +162,10 @@ def aplicar_fator_conversao(
             )
         for col_u in ["Valor_Unitario", "Custo_Unitario"]:
             if col_u in base_m.columns:
-                base_m.loc[mask_entrada, col_u] = (
-                    pd.to_numeric(base_m.loc[mask_entrada, col_u], errors="coerce").fillna(0.0)
-                    / fator_series[mask_entrada]
-                )
+                val_bruto = pd.to_numeric(base_m.loc[mask_entrada, col_u], errors="coerce").fillna(0.0) * fator_previo[mask_entrada]
+                base_m.loc[mask_entrada, col_u] = val_bruto / fator_series[mask_entrada]
+
+        base_m.loc[mask_entrada, "Fator_Aplicado"] = fator_series[mask_entrada]
 
     for col_ent in ["Total_Entradas", "Entradas"]:
         if col_ent in base_c.columns:
@@ -204,29 +219,30 @@ def renderizar_aba_conversao():
     df_consolidado = st.session_state["df_xml_consolidado"]
     df_movs = st.session_state.get("df_movs_detalhadas", pd.DataFrame())
 
-    if "backup_consolidado_original" not in st.session_state:
-        st.session_state["backup_consolidado_original"] = df_consolidado.copy()
-    if "backup_movs_original" not in st.session_state and df_movs is not None and not df_movs.empty:
-        st.session_state["backup_movs_original"] = df_movs.copy()
-
-    base_analise = st.session_state["backup_consolidado_original"].copy()
+    # Sempre reconstrói a base bruta (sem dividir custo) para calcular sugestões reais
+    base_analise = _extrair_base_bruta(df_consolidado)
     if "Fator_Conversao" in df_consolidado.columns:
         mapa_atual = dict(zip(df_consolidado["SKU"].astype(str).str.strip(), df_consolidado["Fator_Conversao"]))
-        base_analise["Fator_Conversao"] = base_analise["SKU"].astype(str).str.strip().map(mapa_atual).fillna(1.0)
+        base_analise["Fator_Conversao"] = base_analise["SKU"].map(mapa_atual).fillna(1.0)
 
-    base_movs_analise = st.session_state.get("backup_movs_original", df_movs)
-    df_analise = _detectar_suspeitos_conversao(base_analise, base_movs_analise)
+    df_analise = _detectar_suspeitos_conversao(base_analise, df_movs)
 
-    if "mapa_sugestoes_iniciais" not in st.session_state:
-        st.session_state["mapa_sugestoes_iniciais"] = dict(zip(df_analise["SKU"], df_analise["Fator_Sugerido"]))
+    cliente_id = st.session_state.get("cliente_id_ativo", "default")
+    chave_sug = f"sugestoes_travadas_{cliente_id}"
+    if chave_sug not in st.session_state:
+        st.session_state[chave_sug] = dict(zip(df_analise["SKU"], df_analise["Fator_Sugerido"]))
     else:
-        for row in df_analise.itertuples(index=False):
-            sku_k = str(row.SKU).strip()
-            sug_atual = float(row.Fator_Sugerido)
-            if sug_atual > st.session_state["mapa_sugestoes_iniciais"].get(sku_k, 1.0):
-                st.session_state["mapa_sugestoes_iniciais"][sku_k] = sug_atual
+        for sku_item, sug_item in zip(df_analise["SKU"], df_analise["Fator_Sugerido"]):
+            if sug_item > 1.0:
+                st.session_state[chave_sug][sku_item] = sug_item
 
-    df_analise["Fator_Sugerido"] = df_analise["SKU"].map(st.session_state["mapa_sugestoes_iniciais"]).fillna(df_analise["Fator_Sugerido"])
+    df_analise["Fator_Sugerido"] = (
+        df_analise["SKU"]
+        .map(st.session_state[chave_sug])
+        .fillna(df_analise["Fator_Sugerido"])
+        .astype(float)
+    )
+    df_analise["Fator_Sugerido"] = np.maximum(df_analise["Fator_Sugerido"], df_analise["Fator_Conversao"])
 
     qtd_suspeitos = int((df_analise["Alerta_Conversao"].str.startswith("⚠️")).sum())
     qtd_ajustados = int((df_analise["Fator_Conversao"] > 1.0).sum())
@@ -250,7 +266,7 @@ def renderizar_aba_conversao():
                         )
                     )
                     df_analise["Fator_Conversao"] = df_analise["SKU"].map(mapa_imp).fillna(df_analise["Fator_Conversao"])
-                    st.success("Tabela De-Para carregada! Clique em 'Aplicar Conversões' abaixo para salvar na nuvem.")
+                    st.success("Tabela De-Para carregada! Clique em 'Aplicar Fatores' abaixo para salvar na nuvem.")
                 else:
                     st.error("O CSV precisa ter as colunas 'SKU' e 'Fator_Conversao'.")
             except Exception as e:
@@ -354,7 +370,7 @@ def renderizar_aba_conversao():
         for row in df_analise.itertuples(index=False):
             sku = str(row.SKU).strip()
             atual = float(row.Fator_Conversao)
-            sugerido = float(st.session_state["mapa_sugestoes_iniciais"].get(sku, row.Fator_Sugerido))
+            sugerido = float(row.Fator_Sugerido)
             mapa_sugestoes[sku] = sugerido if sugerido > 1.0 else atual
 
         qtd_alterados = sum(1 for v in mapa_sugestoes.values() if v > 1.0)

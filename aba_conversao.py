@@ -71,13 +71,11 @@ def _detectar_suspeitos_conversao(df_consolidado: pd.DataFrame, df_movs: pd.Data
     custo_df = pd.to_numeric(df[col_custo], errors="coerce").fillna(0.0) if col_custo else pd.Series(0.0, index=df.index)
     preco_df = pd.to_numeric(df[col_preco], errors="coerce").fillna(0.0) if col_preco else pd.Series(0.0, index=df.index)
 
-    # Reconstrói o custo bruto da nota caso o df_consolidado já tenha sido dividido anteriormente
-    custo_df_bruto = custo_df * df["Fator_Conversao"]
-
+    # _extrair_base_bruta já garante que custo_df esteja no valor bruto da nota (sem dupla multiplicação)
     custo_mov = df["SKU"].map(mapa_custo_entrada).fillna(0.0)
     preco_mov = df["SKU"].map(mapa_preco_saida).fillna(0.0)
 
-    custo_val = np.where(custo_mov > 0, custo_mov, custo_df_bruto)
+    custo_val = np.where(custo_mov > 0, custo_mov, custo_df)
     preco_val = np.where(preco_mov > 0, preco_mov, preco_df)
 
     custo_val = pd.Series(custo_val, index=df.index, dtype=float)
@@ -193,8 +191,9 @@ def _persistir_conversao_nuvem(mapa_fatores: dict[str, float], novo_consolidado:
     if not cliente_id:
         st.error("Erro: Nenhum cliente ativo identificado na sessão ('cliente_id_ativo'). Os dados não foram enviados ao Supabase.")
         return False
-    atualizar_fatores_conversao_db(cliente_id, mapa_fatores)
+    # Garante que os produtos existam na tabela public.produtos antes de atualizar fatores e movimentações
     salvar_produtos_upsert(cliente_id, novo_consolidado)
+    atualizar_fatores_conversao_db(cliente_id, mapa_fatores)
     return True
 
 
@@ -218,16 +217,28 @@ def renderizar_aba_conversao():
 
     df_consolidado = st.session_state["df_xml_consolidado"]
     df_movs = st.session_state.get("df_movs_detalhadas", pd.DataFrame())
+    cliente_id = st.session_state.get("cliente_id_ativo", "default")
+
+    # Sincroniza fatores confirmados na sessão para evitar reset em caso de rerun
+    chave_fat_confirmados = f"fatores_confirmados_{cliente_id}"
+    fatores_confirmados = st.session_state.get(chave_fat_confirmados, {})
 
     # Sempre reconstrói a base bruta (sem dividir custo) para calcular sugestões reais
     base_analise = _extrair_base_bruta(df_consolidado)
+
+    mapa_atual = {}
     if "Fator_Conversao" in df_consolidado.columns:
-        mapa_atual = dict(zip(df_consolidado["SKU"].astype(str).str.strip(), df_consolidado["Fator_Conversao"]))
-        base_analise["Fator_Conversao"] = base_analise["SKU"].map(mapa_atual).fillna(1.0)
+        mapa_atual = {
+            str(s).strip(): float(f)
+            for s, f in zip(df_consolidado["SKU"], pd.to_numeric(df_consolidado["Fator_Conversao"], errors="coerce").fillna(1.0))
+            if float(f) > 1.0
+        }
+    mapa_atual.update({k: v for k, v in fatores_confirmados.items() if float(v) > 1.0})
+
+    base_analise["Fator_Conversao"] = base_analise["SKU"].map(mapa_atual).fillna(1.0)
 
     df_analise = _detectar_suspeitos_conversao(base_analise, df_movs)
 
-    cliente_id = st.session_state.get("cliente_id_ativo", "default")
     chave_sug = f"sugestoes_travadas_{cliente_id}"
     if chave_sug not in st.session_state:
         st.session_state[chave_sug] = dict(zip(df_analise["SKU"], df_analise["Fator_Sugerido"]))
@@ -354,6 +365,8 @@ def renderizar_aba_conversao():
         for row in df_editado.itertuples(index=False):
             mapa_final[str(row.SKU).strip()] = float(row.Fator_Conversao)
 
+        st.session_state[chave_fat_confirmados] = {k: v for k, v in mapa_final.items() if float(v) > 1.0}
+
         novo_consolidado, novas_movs = aplicar_fator_conversao(df_consolidado, df_movs, mapa_final)
         st.session_state["df_xml_consolidado"] = novo_consolidado
         if not novas_movs.empty:
@@ -380,6 +393,8 @@ def renderizar_aba_conversao():
                 "Verifique se 'Custo Nota (R$)' e 'Preço Venda (R$)' estão preenchidos corretamente."
             )
         else:
+            st.session_state[chave_fat_confirmados] = {k: v for k, v in mapa_sugestoes.items() if float(v) > 1.0}
+
             novo_consolidado, novas_movs = aplicar_fator_conversao(df_consolidado, df_movs, mapa_sugestoes)
             st.session_state["df_xml_consolidado"] = novo_consolidado
             if not novas_movs.empty:
